@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import imageio.v2 as imageio
@@ -20,10 +22,13 @@ def _sanitize_filename(name: str) -> str:
 
 @dataclass
 class _PendingClip:
-    achievement_key: str
+    event_key: str
+    category: str
+    label: str
     step: int
     frames: List[np.ndarray] = field(default_factory=list)
     remaining_post_frames: int = 120
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class AchievementHighlightRecorder:
@@ -84,16 +89,27 @@ class AchievementHighlightRecorder:
                 still_pending.append(clip)
         self._pending = still_pending
 
-    def trigger(self, achievement_key: str, global_step: int) -> bool:
-        """Trigger a clean FHD 60fps clip capture if this achievement was not recorded before."""
+    def trigger(
+        self,
+        achievement_key: str,
+        global_step: int,
+        category: str = "highlight",
+        label: Optional[str] = None,
+        post_ticks_override: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Trigger a clean FHD 60fps clip capture if this event key was not recorded before."""
         if achievement_key in self.recorded_achievements:
             return False
         self.recorded_achievements.add(achievement_key)
         clip = _PendingClip(
-            achievement_key=achievement_key,
+            event_key=achievement_key,
+            category=category,
+            label=label or achievement_key,
             step=int(global_step),
             frames=list(self._ring),
-            remaining_post_frames=self.post_ticks,
+            remaining_post_frames=post_ticks_override if post_ticks_override is not None else self.post_ticks,
+            metadata=dict(metadata or {}),
         )
         self._pending.append(clip)
         return True
@@ -121,8 +137,9 @@ class AchievementHighlightRecorder:
     def _encode_clip(self, clip: _PendingClip) -> None:
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = _sanitize_filename(clip.achievement_key.replace(":", "_"))
-            out_path = self.output_dir / f"step_{clip.step:07d}_{safe_name}_1080p60.mp4"
+            safe_cat = _sanitize_filename(clip.category)
+            safe_label = _sanitize_filename(clip.label.replace(":", "_"))
+            out_path = self.output_dir / f"step_{clip.step:07d}_{safe_cat}_{safe_label}_1080p60.mp4"
 
             with imageio.get_writer(
                 str(out_path),
@@ -141,13 +158,31 @@ class AchievementHighlightRecorder:
                         writer.append_data(out_frame)
 
             size_mb = out_path.stat().st_size / (1024 * 1024)
+            out_frames = len(clip.frames) * self.frame_repeat
+            manifest_entry = {
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "step": clip.step,
+                "category": clip.category,
+                "event_key": clip.event_key,
+                "label": clip.label,
+                "file": out_path.name,
+                "resolution": f"{self.target_w}x{self.target_h}",
+                "fps": self.output_fps,
+                "duration_sec": round(out_frames / max(self.output_fps, 1), 2),
+                "size_mb": round(size_mb, 2),
+                **clip.metadata,
+            }
             with self._lock:
                 self.saved_files.append(str(out_path))
+                manifest_path = self.output_dir / "clip_manifest.jsonl"
+                with manifest_path.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(manifest_entry, ensure_ascii=False) + "\n")
+
             print(
-                f"  [FHD 60fps CLIP SAVED] {clip.achievement_key} "
-                f"({len(clip.frames)} ticks -> {len(clip.frames) * self.frame_repeat} frames @ {self.output_fps}fps, "
-                f"{size_mb:.2f} MB) -> {out_path}",
+                f"  [FHD 60fps CLIP SAVED] [{clip.category}] {clip.label} "
+                f"({len(clip.frames)} ticks -> {out_frames} frames @ {self.output_fps}fps, "
+                f"{size_mb:.2f} MB) -> {out_path.name}",
                 flush=True,
             )
         except Exception as exc:
-            print(f"  [FHD CLIP ERROR] {clip.achievement_key}: {exc}", flush=True)
+            print(f"  [FHD CLIP ERROR] {clip.event_key}: {exc}", flush=True)

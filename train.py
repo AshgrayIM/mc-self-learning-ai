@@ -273,8 +273,9 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
                             f"Step {step_num} (W{i}): {achv} ***",
                             flush=True,
                         )
+                for clip_key in step_res.infos[i].get("triggered_clip_keys", []):
+                    agent.recorded_highlights.add(clip_key)
                 for clip_achv in step_res.infos[i].get("triggered_clips", []):
-                    agent.recorded_highlights.add(clip_achv)
                     last_achievement = clip_achv
                     banner_text = f"FHD CLIP: {clip_achv}"
                     banner_ttl = 30

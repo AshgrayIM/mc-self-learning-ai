@@ -30,8 +30,8 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
         name: str = PROGRESS_ENV_ID,
         resolution: Tuple[int, int] = (256, 256),
         max_episode_steps: Optional[int] = None,
-        allow_passage_of_time: bool = False,
-        allow_spawning: bool = False,
+        allow_passage_of_time: bool = True,
+        allow_spawning: bool = True,
         enable_progression_stats: bool = True,
         **kwargs,
     ):
@@ -58,6 +58,7 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
                     handlers.ObserveFromFullStats("pickup"),
                     handlers.ObserveFromFullStats("craft_item"),
                     handlers.ObserveFromFullStats("use_item"),
+                    handlers.ObserveFromFullStats("damage_dealt"),
                     handlers.ObserveFromFullStats("kill_entity"),
                 ]
             )

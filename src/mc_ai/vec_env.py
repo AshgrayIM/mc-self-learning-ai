@@ -120,13 +120,20 @@ def _worker_main(
         life_steps = 0
 
         if worker_idx == 0 and bool(cfg.get("enable_fhd_clips", True)):
+            from mc_ai.clip_triggers import YouTubeClipTriggerEngine
+
             recorder = _make_w0_recorder(cfg, recorded_highlights)
+            clip_engine = YouTubeClipTriggerEngine(already_recorded=recorded_highlights)
+        else:
+            clip_engine = None
 
         while True:
             cmd, data = conn.recv()
             if cmd == "reset":
                 obs = env.reset()
                 tracker.reset(obs)
+                if clip_engine is not None:
+                    clip_engine.reset_life(obs)
                 life_steps = 0
                 if recorder is not None and resize_wrapper is not None:
                     recorder.push_tick_frame(resize_wrapper.last_raw_pov)
@@ -160,10 +167,31 @@ def _worker_main(
                 done = bool(env_done or (max_life_steps > 0 and life_steps >= max_life_steps))
 
                 triggered_clips: List[str] = []
-                if recorder is not None:
-                    for achv in prog["newly_discovered"]:
-                        if recorder.trigger(achv, global_step):
-                            triggered_clips.append(achv)
+                triggered_clip_keys: List[str] = []
+                if recorder is not None and clip_engine is not None:
+                    clip_events = clip_engine.evaluate(next_obs, prog, done=done, global_step=global_step)
+                    life_val = float(next_obs.get("life_stats", {}).get("life", 20.0))
+                    loc = next_obs.get("location_stats", {})
+                    meta = {
+                        "hp": round(life_val, 1),
+                        "x": round(float(loc.get("xpos", 0.0)), 1),
+                        "z": round(float(loc.get("zpos", 0.0)), 1),
+                        "blocks_mined": int(prog["blocks_mined"]),
+                        "items_picked": int(prog["items_picked"]),
+                        "max_displacement": round(float(prog["max_displacement"]), 1),
+                    }
+                    for ev in clip_events:
+                        post_override = 20 if ev.category == "death" else None
+                        if recorder.trigger(
+                            ev.key,
+                            global_step,
+                            category=ev.category,
+                            label=ev.label,
+                            post_ticks_override=post_override,
+                            metadata=meta,
+                        ):
+                            triggered_clips.append(f"{ev.category}:{ev.label}")
+                            triggered_clip_keys.append(ev.key)
 
                 info_out: Dict[str, Any] = {
                     "action_name": info.get("action_name", "-"),
@@ -179,6 +207,7 @@ def _worker_main(
                     "discovery_reward": prog["discovery_reward"],
                     "newly_discovered": prog["newly_discovered"],
                     "triggered_clips": triggered_clips,
+                    "triggered_clip_keys": triggered_clip_keys,
                     "is_recording_clip": recorder.is_recording if recorder is not None else False,
                     "clips_saved_count": len(recorder.saved_files) if recorder is not None else 0,
                     "terminal_obs_stack": next_obs["pov_stack"],
@@ -201,6 +230,8 @@ def _worker_main(
                     }
                     reset_obs = env.reset()
                     tracker.reset(reset_obs)
+                    if clip_engine is not None:
+                        clip_engine.reset_life(reset_obs)
                     life_steps = 0
                     obs_stack_out = reset_obs["pov_stack"]
                     pov_out = reset_obs["pov"]
@@ -254,15 +285,21 @@ class SingleMinecraftVecEnv:
         self.action_space = self.env.action_space
         self.max_life_steps = int(cfg.get("max_life_steps", 0))
         self.life_steps = 0
-        self.recorder = (
-            _make_w0_recorder(cfg, set(recorded_highlights or set()))
-            if bool(cfg.get("enable_fhd_clips", True))
-            else None
-        )
+        if bool(cfg.get("enable_fhd_clips", True)):
+            from mc_ai.clip_triggers import YouTubeClipTriggerEngine
+
+            rec_init = set(recorded_highlights or set())
+            self.recorder = _make_w0_recorder(cfg, rec_init)
+            self.clip_engine = YouTubeClipTriggerEngine(already_recorded=rec_init)
+        else:
+            self.recorder = None
+            self.clip_engine = None
 
     def reset(self) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         obs = self.env.reset()
         self.tracker.reset(obs)
+        if self.clip_engine is not None:
+            self.clip_engine.reset_life(obs)
         self.life_steps = 0
         if self.recorder is not None and self.resize_wrapper is not None:
             self.recorder.push_tick_frame(self.resize_wrapper.last_raw_pov)
@@ -286,10 +323,31 @@ class SingleMinecraftVecEnv:
         done = bool(env_done or (self.max_life_steps > 0 and self.life_steps >= self.max_life_steps))
 
         triggered_clips: List[str] = []
-        if self.recorder is not None:
-            for achv in prog["newly_discovered"]:
-                if self.recorder.trigger(achv, global_step):
-                    triggered_clips.append(achv)
+        triggered_clip_keys: List[str] = []
+        if self.recorder is not None and self.clip_engine is not None:
+            clip_events = self.clip_engine.evaluate(next_obs, prog, done=done, global_step=global_step)
+            life_val = float(next_obs.get("life_stats", {}).get("life", 20.0))
+            loc = next_obs.get("location_stats", {})
+            meta = {
+                "hp": round(life_val, 1),
+                "x": round(float(loc.get("xpos", 0.0)), 1),
+                "z": round(float(loc.get("zpos", 0.0)), 1),
+                "blocks_mined": int(prog["blocks_mined"]),
+                "items_picked": int(prog["items_picked"]),
+                "max_displacement": round(float(prog["max_displacement"]), 1),
+            }
+            for ev in clip_events:
+                post_override = 20 if ev.category == "death" else None
+                if self.recorder.trigger(
+                    ev.key,
+                    global_step,
+                    category=ev.category,
+                    label=ev.label,
+                    post_ticks_override=post_override,
+                    metadata=meta,
+                ):
+                    triggered_clips.append(f"{ev.category}:{ev.label}")
+                    triggered_clip_keys.append(ev.key)
 
         info_out: Dict[str, Any] = {
             "action_name": info.get("action_name", "-"),
@@ -305,6 +363,7 @@ class SingleMinecraftVecEnv:
             "discovery_reward": prog["discovery_reward"],
             "newly_discovered": prog["newly_discovered"],
             "triggered_clips": triggered_clips,
+            "triggered_clip_keys": triggered_clip_keys,
             "is_recording_clip": self.recorder.is_recording if self.recorder is not None else False,
             "clips_saved_count": len(self.recorder.saved_files) if self.recorder is not None else 0,
             "terminal_obs_stack": next_obs["pov_stack"],
@@ -331,6 +390,8 @@ class SingleMinecraftVecEnv:
             }
             reset_obs = self.env.reset()
             self.tracker.reset(reset_obs)
+            if self.clip_engine is not None:
+                self.clip_engine.reset_life(reset_obs)
             self.life_steps = 0
             obs_stack_out = reset_obs["pov_stack"]
             pov_out = reset_obs["pov"]
