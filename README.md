@@ -80,7 +80,10 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 기본 설정(`configs/default.yaml`)으로 학습을 시작합니다. **같은 명령어를 다시 실행하면 `checkpoints/<run_name>/latest.pt`를 자동으로 감지해 이어서 학습(Resume)** 합니다.
 
 ```powershell
-# 기본 실행 / 자동 재개 (20,000 에이전트 의사결정 스텝)
+# 실시간 플레이 화면 창 + 웹 스트림(http://127.0.0.1:8080)과 함께 학습 시작 / 자동 재개
+.\run_train_live.bat
+
+# 기본 실행 / 자동 재개 (뷰어 창 없이 고속 학습, 20,000 에이전트 의사결정 스텝)
 .\run_train.bat
 
 # 짧은 테스트 학습 (예: 1,000 스텝, 2 에피소드마다 영상 저장)
@@ -90,6 +93,10 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 .\run_train.bat --run-name mc_curiosity_v1 --no-resume
 ```
 
+- **실시간 플레이 화면 보기 (`.\run_train_live.bat`)**:
+  - OpenCV 실시간 창(`Minecraft 64x64 Self-Learning AI (Live)`)이 자동으로 열려 **[원본 3D 화면 | AI 입력 64×64 화면 | 실시간 호기심 게이지·행동·이동거리·수면 단계 HUD]** 를 실시간으로 확인할 수 있습니다.
+  - 동시에 브라우저에서 `http://127.0.0.1:8080`으로도 실시간 중계를 볼 수 있습니다.
+  - 뷰어 창에서 `Q`를 누르거나 창을 닫아도 학습은 중단되지 않고 계속 진행됩니다.
 - **중단 및 저장**: 실행 중 `Ctrl + C`를 누르면 현재 가중치와 옵티마이저·스텝 카운터를 `checkpoints/<run_name>/latest.pt`에 안전하게 저장한 뒤 마인크래프트를 정상 종료합니다.
 - **플레이 영상 확인**: `videos/<run_name>/ep_XXXX_step_YYYYYYY.mp4`에 **[왼쪽: 원본 256×256 화면 | 오른쪽: AI 입력 64×64 화면]** 비교 영상이 자동 저장됩니다.
 

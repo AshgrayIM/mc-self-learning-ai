@@ -31,6 +31,7 @@ import minerl  # noqa: E402, F401
 from mc_ai.action_space import DiscreteExplorationWrapper  # noqa: E402
 from mc_ai.agent import AgentConfig, SelfLearningAgent  # noqa: E402
 from mc_ai.env_spec import make_exploration_env  # noqa: E402
+from mc_ai.live_viewer import LiveMonitorViewer, compose_hud_frame  # noqa: E402
 
 
 def load_yaml_config(path: Path) -> Dict[str, Any]:
@@ -79,6 +80,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint-every-episodes", type=int, default=None, help="Save checkpoint every N episodes")
     parser.add_argument("--batch-size", type=int, default=None, help="Mini-batch size")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
+    parser.add_argument("--live-view", action="store_true", help="Open real-time OpenCV gameplay & HUD viewer window")
+    parser.add_argument("--live-port", type=int, default=0, help="Optional localhost port for browser MJPEG live stream (e.g. 8080)")
     parser.add_argument("--no-resume", action="store_true", help="Start fresh instead of resuming latest.pt")
     return parser.parse_args()
 
@@ -100,6 +103,10 @@ def merge_config(args: argparse.Namespace) -> Dict[str, Any]:
     for key, val in overrides.items():
         if val is not None:
             cfg[key] = val
+    if args.live_view:
+        cfg["live_view"] = True
+    if args.live_port and args.live_port > 0:
+        cfg["live_port"] = args.live_port
     return cfg
 
 
@@ -183,6 +190,12 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
         return
 
     writer = SummaryWriter(log_dir=str(tb_dir))
+    live_view = bool(cfg.get("live_view", False))
+    live_port = int(cfg.get("live_port", 0))
+    viewer: Optional[LiveMonitorViewer] = None
+    if live_view or live_port > 0:
+        viewer = LiveMonitorViewer(enable_window=live_view, web_port=live_port)
+
     session_start = time.time()
     session_steps = 0
 
@@ -198,9 +211,27 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
             pov = obs["pov"]
             start_xz = extract_xz(obs)
             max_disp = 0.0
+            last_raw_cur = 0.0
+            last_norm_cur = 0.0
 
             if record_video:
                 frames.append(make_comparison_frame(pov, getattr(base_env, "last_raw_pov", None)))
+            if viewer is not None and viewer.active:
+                viewer.show_rgb(
+                    compose_hud_frame(
+                        pov_64=pov,
+                        raw_pov=getattr(base_env, "last_raw_pov", None),
+                        episode=ep_idx,
+                        step=agent.total_steps,
+                        total_steps=total_steps_target,
+                        action_name="reset",
+                        curiosity_raw=0.0,
+                        curiosity_norm=0.0,
+                        displacement=0.0,
+                        epsilon=agent.epsilon,
+                        sleep_cycles=agent.sleep_cycles,
+                    )
+                )
 
             ep_steps = 0
             ep_raw_curiosity = 0.0
@@ -211,7 +242,29 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
 
             while ep_steps < episode_steps and agent.total_steps < total_steps_target:
                 action = agent.select_action(pov)
-                next_obs, ext_reward, done, info = env.step(action)
+
+                def _on_tick(tick_obs: dict, act_name: str) -> None:
+                    if viewer is not None and viewer.active:
+                        viewer.show_rgb(
+                            compose_hud_frame(
+                                pov_64=tick_obs["pov"],
+                                raw_pov=getattr(base_env, "last_raw_pov", None),
+                                episode=ep_idx,
+                                step=agent.total_steps,
+                                total_steps=total_steps_target,
+                                action_name=act_name,
+                                curiosity_raw=last_raw_cur,
+                                curiosity_norm=last_norm_cur,
+                                displacement=max_disp,
+                                epsilon=agent.epsilon,
+                                sleep_cycles=agent.sleep_cycles,
+                            )
+                        )
+
+                next_obs, ext_reward, done, info = env.step(
+                    action,
+                    on_tick=_on_tick if (viewer is not None and viewer.active) else None,
+                )
                 next_pov = next_obs["pov"]
 
                 cur_xz = extract_xz(next_obs)
@@ -221,13 +274,32 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
                         max_disp = disp
 
                 obs_m = agent.observe(pov, action, ext_reward, next_pov, done)
-                ep_raw_curiosity += obs_m["raw_intrinsic_reward"]
-                ep_norm_curiosity += obs_m["norm_intrinsic_reward"]
+                last_raw_cur = obs_m["raw_intrinsic_reward"]
+                last_norm_cur = obs_m["norm_intrinsic_reward"]
+                ep_raw_curiosity += last_raw_cur
+                ep_norm_curiosity += last_norm_cur
                 ep_steps += 1
                 session_steps += 1
 
                 if record_video:
                     frames.append(make_comparison_frame(next_pov, getattr(base_env, "last_raw_pov", None)))
+
+                if viewer is not None and viewer.active:
+                    viewer.show_rgb(
+                        compose_hud_frame(
+                            pov_64=next_pov,
+                            raw_pov=getattr(base_env, "last_raw_pov", None),
+                            episode=ep_idx,
+                            step=agent.total_steps,
+                            total_steps=total_steps_target,
+                            action_name=str(info.get("action_name", "-")),
+                            curiosity_raw=last_raw_cur,
+                            curiosity_norm=last_norm_cur,
+                            displacement=max_disp,
+                            epsilon=agent.epsilon,
+                            sleep_cycles=agent.sleep_cycles,
+                        )
+                    )
 
                 step_num = agent.total_steps
                 writer.add_scalar("curiosity/raw_step", obs_m["raw_intrinsic_reward"], step_num)
@@ -271,6 +343,23 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
             # Periodic offline sleep / consolidation phase
             sleep_str = ""
             if sleep_every_episodes > 0 and (agent.total_episodes % sleep_every_episodes == 0):
+                if viewer is not None and viewer.active:
+                    viewer.show_rgb(
+                        compose_hud_frame(
+                            pov_64=pov,
+                            raw_pov=getattr(base_env, "last_raw_pov", None),
+                            episode=agent.total_episodes,
+                            step=agent.total_steps,
+                            total_steps=total_steps_target,
+                            action_name="SLEEP",
+                            curiosity_raw=last_raw_cur,
+                            curiosity_norm=last_norm_cur,
+                            displacement=max_disp,
+                            epsilon=agent.epsilon,
+                            sleep_cycles=agent.sleep_cycles,
+                            status_banner="SLEEP PHASE: CONSOLIDATING MEMORY...",
+                        )
+                    )
                 sleep_m = agent.sleep_consolidate(num_steps=sleep_steps)
                 if sleep_m["sleep_steps"] > 0:
                     writer.add_scalar("sleep/td_loss", sleep_m["sleep_td_loss"], agent.sleep_cycles)
@@ -306,6 +395,8 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
         print("\n[INTERRUPT] Gracefully stopping training and saving latest checkpoint...")
     finally:
         agent.save_checkpoint(latest_ckpt)
+        if viewer is not None:
+            viewer.close()
         writer.flush()
         writer.close()
         env.close()

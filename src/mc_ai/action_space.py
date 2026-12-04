@@ -52,8 +52,9 @@ class DiscreteExplorationWrapper(gym.Wrapper):
             act["camera"] = np.array(spec.camera, dtype=np.float32)
         return act
 
-    def step(self, action_idx: int):
+    def step(self, action_idx: int, on_tick=None):
         minerl_action = self.to_minerl_action(action_idx)
+        action_name = self.action_specs[int(action_idx)].name
         total_reward = 0.0
         done = False
         info: dict = {}
@@ -61,8 +62,10 @@ class DiscreteExplorationWrapper(gym.Wrapper):
         for _ in range(self.action_repeat):
             obs, reward, done, info = self.env.step(minerl_action)
             total_reward += float(reward)
+            if on_tick is not None:
+                on_tick(obs, action_name)
             if done:
                 break
         info = dict(info)
-        info["action_name"] = self.action_specs[int(action_idx)].name
+        info["action_name"] = action_name
         return obs, total_reward, done, info
