@@ -1,0 +1,9 @@
+@echo off
+setlocal
+set "CONDA_EXE=%USERPROFILE%\miniforge3\Scripts\conda.exe"
+if not exist "%CONDA_EXE%" (
+    echo [ERROR] Miniforge3 conda.exe not found at %CONDA_EXE%
+    exit /b 1
+)
+"%CONDA_EXE%" run --no-capture-output -n mc-ai tensorboard --logdir runs --port 6006 %*
+endlocal

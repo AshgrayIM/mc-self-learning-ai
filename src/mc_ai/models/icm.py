@@ -39,8 +39,9 @@ class RunningRewardNormalizer:
         self.count = tot_count
 
     def normalize(self, values: torch.Tensor) -> torch.Tensor:
-        std = (self.var ** 0.5) + 1e-6
-        return torch.clamp(values / std, 0.0, self.clip)
+        # Scale by running RMS so average curiosity stays near ~1.0 while spikes remain sharp
+        rms = ((self.mean ** 2 + self.var) ** 0.5) + 1e-6
+        return torch.clamp(values / rms, 0.0, self.clip)
 
     def state_dict(self) -> dict:
         return {"mean": self.mean, "var": self.var, "count": self.count, "clip": self.clip}

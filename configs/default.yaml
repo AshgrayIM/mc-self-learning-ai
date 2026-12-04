@@ -1,0 +1,39 @@
+# Default configuration for Minecraft 64x64 Self-Learning AI
+run_name: mc_curiosity_v1
+env_id: MineRLExplore64-v0
+obs_size: 64
+render_size: 256
+action_repeat: 4
+
+# Training schedule
+total_steps: 20000
+episode_steps: 250
+warmup_steps: 64
+update_every: 1
+sleep_every_episodes: 1
+sleep_steps: 32
+checkpoint_every_episodes: 2
+video_every: 2
+video_fps: 15
+seed: 42
+
+# Agent hyperparameters
+feature_dim: 256
+hidden_dim: 256
+gamma: 0.99
+q_lr: 0.0003
+icm_lr: 0.0003
+icm_beta: 0.2
+intrinsic_reward_scale: 1.0
+extrinsic_reward_weight: 0.0
+batch_size: 64
+short_term_capacity: 20000
+long_term_capacity: 20000
+long_term_ratio: 0.35
+sleep_long_term_ratio: 0.5
+sleep_distill_coef: 0.25
+target_tau: 0.01
+eps_start: 0.9
+eps_end: 0.1
+eps_decay_steps: 10000
+max_grad_norm: 5.0
