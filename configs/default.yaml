@@ -10,7 +10,7 @@ pitch_max: 45.0
 
 # Parallelism & GPU utilization (RTX 4080 Super + 64GB RAM)
 num_envs: 4
-worker_stagger_sec: 4.0
+worker_stagger_sec: 2.0
 use_amp: true
 
 # Training schedule

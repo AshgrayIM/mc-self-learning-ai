@@ -173,13 +173,28 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
 
     writer = SummaryWriter(log_dir=str(tb_dir))
     viewer: Optional[LiveMonitorViewer] = None
-    if live_view or live_port > 0:
-        viewer = LiveMonitorViewer(enable_window=live_view, web_port=live_port)
 
     t_reset = time.time()
-    print(f"Launching {num_envs} Minecraft instance(s)...", flush=True)
+    print(f"Launching {num_envs} Minecraft instance(s) (usually 30~50s, please wait)...", flush=True)
     obs_stacks, povs, w0_raw = vec_env.reset()
     print(f"All {num_envs} Minecraft instance(s) ready in {time.time() - t_reset:.1f}s!", flush=True)
+
+    # Open the live OpenCV window AFTER Minecraft instances finish booting so Windows never marks it "Not Responding"
+    if live_view or live_port > 0:
+        viewer = LiveMonitorViewer(enable_window=live_view, web_port=live_port)
+        viewer.show_rgb(
+            compose_hud_frame(
+                pov_64=povs[0],
+                raw_pov=w0_raw,
+                episode=agent.total_episodes + 1,
+                step=agent.total_steps,
+                total_steps=total_steps_target,
+                action_name="ready",
+                epsilon=agent.epsilon,
+                sleep_cycles=agent.sleep_cycles,
+                num_envs=num_envs,
+            )
+        )
 
     # Track per-worker episode stats for logging
     w_cur_raw = [0.0] * num_envs

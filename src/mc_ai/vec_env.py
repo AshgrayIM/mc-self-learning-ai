@@ -62,18 +62,29 @@ def _get_resize_wrapper(env):
 
 
 def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool) -> None:
-    # Enable MineRL built-in temp instance isolation so multiple Minecraft JVMs do not fight over files/logs
+    import traceback
+
+    # Isolate each Minecraft JVM in C:\workspace\...\mc_cache\tmp_instances (avoids filling Z:\Temp)
+    project_root = Path(__file__).resolve().parent.parent.parent
+    tmp_root = project_root / "mc_cache" / "tmp_instances"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = str(tmp_root)
+    os.environ["TMP"] = str(tmp_root)
     os.environ["MINERL_TMP_INSTANCES"] = "1"
-    stagger_sec = float(cfg.get("worker_stagger_sec", 4.0))
+
+    stagger_sec = float(cfg.get("worker_stagger_sec", 2.0))
     if worker_idx > 0 and stagger_sec > 0:
         time.sleep(worker_idx * stagger_sec)
 
-    base_env, env, tracker = _build_worker_env(cfg, worker_idx)
-    resize_wrapper = _get_resize_wrapper(base_env)
-    episode_steps_limit = int(cfg.get("episode_steps", 250))
-    ep_steps = 0
-
+    env = None
     try:
+        print(f"  [Worker {worker_idx}] Launching isolated Minecraft instance...", flush=True)
+        t0 = time.time()
+        base_env, env, tracker = _build_worker_env(cfg, worker_idx)
+        resize_wrapper = _get_resize_wrapper(base_env)
+        episode_steps_limit = int(cfg.get("episode_steps", 250))
+        ep_steps = 0
+
         while True:
             cmd, data = conn.recv()
             if cmd == "reset":
@@ -81,12 +92,16 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                 tracker.reset(obs)
                 ep_steps = 0
                 raw_pov = resize_wrapper.last_raw_pov if (send_raw_pov and resize_wrapper is not None) else None
+                print(f"  [Worker {worker_idx}] Ready! ({time.time() - t0:.1f}s)", flush=True)
                 conn.send(
                     (
-                        obs["pov_stack"],
-                        obs["pov"],
-                        raw_pov,
-                        {"pitch": float(obs.get("location_stats", {}).get("pitch", 0.0))},
+                        "ok",
+                        (
+                            obs["pov_stack"],
+                            obs["pov"],
+                            raw_pov,
+                            {"pitch": float(obs.get("location_stats", {}).get("pitch", 0.0))},
+                        ),
                     )
                 )
             elif cmd == "step":
@@ -133,15 +148,33 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                     if send_raw_pov and resize_wrapper is not None:
                         raw_pov = resize_wrapper.last_raw_pov
 
-                conn.send((obs_stack_out, pov_out, float(ext_r), float(prog["progression_reward"]), done, info_out, raw_pov))
+                conn.send(
+                    (
+                        "ok",
+                        (obs_stack_out, pov_out, float(ext_r), float(prog["progression_reward"]), done, info_out, raw_pov),
+                    )
+                )
             elif cmd == "close":
                 break
-    finally:
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        tb = traceback.format_exc()
+        print(f"  [Worker {worker_idx}] ERROR:\n{tb}", flush=True)
         try:
-            env.close()
+            conn.send(("err", tb))
         except Exception:
             pass
-        conn.close()
+    finally:
+        if env is not None:
+            try:
+                env.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 class SingleMinecraftVecEnv:
@@ -246,10 +279,17 @@ class SubprocMinecraftVecEnv:
             self._parents.append(parent_conn)
             self._procs.append(proc)
 
+    @staticmethod
+    def _recv_checked(conn, worker_idx: int):
+        status, payload = conn.recv()
+        if status == "err":
+            raise RuntimeError(f"Worker {worker_idx} failed:\n{payload}")
+        return payload
+
     def reset(self) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         for conn in self._parents:
             conn.send(("reset", None))
-        results = [conn.recv() for conn in self._parents]
+        results = [self._recv_checked(conn, i) for i, conn in enumerate(self._parents)]
         obs_stacks = np.stack([r[0] for r in results], axis=0)
         povs = np.stack([r[1] for r in results], axis=0)
         worker0_raw = results[0][2]
@@ -258,7 +298,7 @@ class SubprocMinecraftVecEnv:
     def step(self, actions: List[int], on_tick=None) -> VecStepResult:
         for conn, act in zip(self._parents, actions):
             conn.send(("step", int(act)))
-        results = [conn.recv() for conn in self._parents]
+        results = [self._recv_checked(conn, i) for i, conn in enumerate(self._parents)]
         obs_stacks = np.stack([r[0] for r in results], axis=0)
         povs = np.stack([r[1] for r in results], axis=0)
         ext_rewards = [r[2] for r in results]
