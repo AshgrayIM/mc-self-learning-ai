@@ -190,16 +190,21 @@ def register_exploration_env(
     render_resolution: Tuple[int, int] = (256, 256),
     max_episode_steps: Optional[int] = None,
     enable_progression_stats: Optional[bool] = None,
+    gui_scale: Optional[float] = None,
 ) -> str:
     """Register the exploration/progression environment with Gym if not already registered."""
     if enable_progression_stats is None:
         enable_progression_stats = env_id != DEFAULT_ENV_ID
+    if gui_scale is None:
+        # Use comfortable Minecraft HUD scaling for HD/FHD recording windows
+        gui_scale = 3.0 if render_resolution[0] >= 1280 else 1.0
     if env_id not in gym.envs.registry.env_specs:
         spec = Exploration64EnvSpec(
             name=env_id,
             resolution=render_resolution,
             max_episode_steps=max_episode_steps,
             enable_progression_stats=enable_progression_stats,
+            guiscale_range=[gui_scale, gui_scale],
         )
         spec.register()
     return env_id
@@ -211,16 +216,22 @@ def make_exploration_env(
     render_resolution: Tuple[int, int] = (256, 256),
     max_episode_steps: Optional[int] = None,
     frame_stack: int = 1,
+    gui_scale: Optional[float] = None,
 ) -> gym.Env:
     """Create a MineRL environment wrapped to output exact 64x64 RGB frames (and optional frame stack)."""
     if env_id in (DEFAULT_ENV_ID, PROGRESS_ENV_ID):
-        # Allow distinct resolutions (e.g., Worker 0 at 1920x1080, Workers 1..3 at 256x256)
-        spec_id = env_id if render_resolution == (256, 256) else f"{env_id.split('-v')[0]}_{render_resolution[0]}x{render_resolution[1]}-v0"
+        gs = gui_scale if gui_scale is not None else (3.0 if render_resolution[0] >= 1280 else 1.0)
+        spec_id = (
+            env_id
+            if (render_resolution == (256, 256) and gs == 1.0)
+            else f"{env_id.split('-v')[0]}_{render_resolution[0]}x{render_resolution[1]}_g{int(gs)}-v0"
+        )
         register_exploration_env(
             env_id=spec_id,
             render_resolution=render_resolution,
             max_episode_steps=max_episode_steps,
             enable_progression_stats=(env_id != DEFAULT_ENV_ID),
+            gui_scale=gs,
         )
         env_id = spec_id
     env: gym.Env = gym.make(env_id)

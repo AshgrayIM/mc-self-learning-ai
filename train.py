@@ -191,15 +191,17 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
 
     if want_previews and previews is not None:
         viewer = LiveMonitorViewer(enable_window=live_view, web_port=live_port)
+        mem_s = agent.replay_buffer.stats()
         viewer.show_rgb(
             compose_multiview_hud_frame(
                 preview_povs=previews,
-                w0_pov_64=povs[0],
                 worker_infos=last_infos,
                 step=agent.total_steps,
                 total_steps=total_steps_target,
                 epsilon=agent.epsilon,
                 sleep_cycles=agent.sleep_cycles,
+                mem_short=mem_s["short_term_size"],
+                mem_long=mem_s["long_term_size"],
                 total_achievements=len(agent.unlocked_achievements),
                 clips_saved=len(agent.recorded_highlights),
                 last_achievement=last_achievement,
@@ -311,18 +313,22 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
 
             if viewer is not None and viewer.active and step_res.preview_povs is not None:
                 sps_now = session_steps / max(time.time() - session_start, 1e-6)
+                mem_s = agent.replay_buffer.stats()
                 viewer.show_rgb(
                     compose_multiview_hud_frame(
                         preview_povs=step_res.preview_povs,
-                        w0_pov_64=step_res.povs[0],
                         worker_infos=step_res.infos,
                         step=step_num,
                         total_steps=total_steps_target,
                         sps=sps_now,
                         curiosity_raw=last_w0_cur_raw,
                         curiosity_norm=last_w0_cur_norm,
+                        td_loss=last_td_loss,
+                        icm_loss=last_icm_loss,
                         epsilon=agent.epsilon,
                         sleep_cycles=agent.sleep_cycles,
+                        mem_short=mem_s["short_term_size"],
+                        mem_long=mem_s["long_term_size"],
                         total_achievements=len(agent.unlocked_achievements),
                         clips_saved=int(step_res.infos[0].get("clips_saved_count", 0)),
                         last_achievement=last_achievement,
@@ -336,18 +342,22 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
                 next_sleep_step = step_num + sleep_every_steps
                 if viewer is not None and viewer.active and step_res.preview_povs is not None:
                     sps_now = session_steps / max(time.time() - session_start, 1e-6)
+                    mem_s = agent.replay_buffer.stats()
                     viewer.show_rgb(
                         compose_multiview_hud_frame(
                             preview_povs=step_res.preview_povs,
-                            w0_pov_64=step_res.povs[0],
                             worker_infos=step_res.infos,
                             step=step_num,
                             total_steps=total_steps_target,
                             sps=sps_now,
                             curiosity_raw=last_w0_cur_raw,
                             curiosity_norm=last_w0_cur_norm,
+                            td_loss=last_td_loss,
+                            icm_loss=last_icm_loss,
                             epsilon=agent.epsilon,
                             sleep_cycles=agent.sleep_cycles,
+                            mem_short=mem_s["short_term_size"],
+                            mem_long=mem_s["long_term_size"],
                             total_achievements=len(agent.unlocked_achievements),
                             clips_saved=int(step_res.infos[0].get("clips_saved_count", 0)),
                             last_achievement=last_achievement,

@@ -20,6 +20,7 @@ use_amp: true
 enable_fhd_clips: true
 w0_clip_width: 1920
 w0_clip_height: 1080
+w0_gui_scale: 3.0
 highlight_fps: 60
 highlight_pre_ticks: 160    # ~8s before achievement (at 20 ticks/s)
 highlight_post_ticks: 120   # ~6s after achievement (at 20 ticks/s)

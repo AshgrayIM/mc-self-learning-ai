@@ -39,9 +39,11 @@ def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
     # Workers 1..N render at fast 256x256 for high-speed parallel experience collection.
     if worker_idx == 0 and bool(cfg.get("enable_fhd_clips", True)):
         render_res = (int(cfg.get("w0_clip_width", 1920)), int(cfg.get("w0_clip_height", 1080)))
+        gui_scale = float(cfg.get("w0_gui_scale", 3.0))
     else:
         rs = int(cfg.get("render_size", 256))
         render_res = (rs, rs)
+        gui_scale = 1.0
 
     base_env = make_exploration_env(
         env_id=str(cfg.get("env_id", PROGRESS_ENV_ID)),
@@ -49,6 +51,7 @@ def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
         render_resolution=render_res,
         max_episode_steps=None,  # Continuous world: never force-reset by timer
         frame_stack=int(cfg.get("frame_stack", 4)),
+        gui_scale=gui_scale,
     )
     env = DiscreteExplorationWrapper(
         base_env,
@@ -193,9 +196,12 @@ def _worker_main(
                             triggered_clips.append(f"{ev.category}:{ev.label}")
                             triggered_clip_keys.append(ev.key)
 
+                life_stats = next_obs.get("life_stats", {}) if isinstance(next_obs.get("life_stats"), dict) else {}
                 info_out: Dict[str, Any] = {
                     "action_name": info.get("action_name", "-"),
                     "pitch": float(info.get("pitch", 0.0)),
+                    "hp": float(life_stats.get("life", 20.0)),
+                    "food": float(life_stats.get("food", 20.0)),
                     "life_steps": life_steps,
                     "blocks_mined": prog["blocks_mined"],
                     "items_picked": prog["items_picked"],
@@ -349,9 +355,12 @@ class SingleMinecraftVecEnv:
                     triggered_clips.append(f"{ev.category}:{ev.label}")
                     triggered_clip_keys.append(ev.key)
 
+        life_stats = next_obs.get("life_stats", {}) if isinstance(next_obs.get("life_stats"), dict) else {}
         info_out: Dict[str, Any] = {
             "action_name": info.get("action_name", "-"),
             "pitch": float(info.get("pitch", 0.0)),
+            "hp": float(life_stats.get("life", 20.0)),
+            "food": float(life_stats.get("food", 20.0)),
             "life_steps": self.life_steps,
             "blocks_mined": prog["blocks_mined"],
             "items_picked": prog["items_picked"],
