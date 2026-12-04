@@ -1,0 +1,107 @@
+# ==========================================
+# Virtual environments & Conda
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+.conda/
+conda-env/
+minerl_env/
+
+# ==========================================
+# Python bytecode & build artifacts
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ==========================================
+# Minecraft / MineRL / MineDojo / Malmo / Gradle caches
+# ==========================================
+.minecraft/
+.minerl/
+.minedojo/
+.gradle/
+mc_cache/
+Malmo*/
+minecraft_data/
+MINERL_DATA_ROOT/
+*.jar
+hs_err_pid*.log
+replay_pid*.log
+minecraft_*.log
+malmo_*.log
+
+# ==========================================
+# Model weights & checkpoints
+# ==========================================
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.onnx
+*.safetensors
+checkpoints/
+models/saved/
+
+# ==========================================
+# Videos & media recordings
+# ==========================================
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.gif
+videos/
+recordings/
+renders/
+
+# ==========================================
+# Training logs & TensorBoard
+# ==========================================
+runs/
+logs/
+tb_logs/
+wandb/
+events.out.tfevents.*
+*.log
+
+# ==========================================
+# Large replay buffers & datasets
+# ==========================================
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.h5
+*.hdf5
+*.parquet
+*.zarr
+buffers/
+replay_buffer/
+data/
+datasets/
+
+# ==========================================
+# OS, Editor & Secrets
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.local
