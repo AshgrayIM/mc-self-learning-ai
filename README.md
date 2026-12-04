@@ -95,7 +95,7 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 .\run_train_live.bat --num-envs 1
 
 # 기존 체크포인트를 무시하고 처음부터 새로 시작
-.\run_train_live.bat --run-name mc_progress_v2 --no-resume
+.\run_train_live.bat --run-name main --no-resume
 ```
 
 - **지속 월드(Continuous World)**: 짧은 에피소드 타이머로 월드를 초기화하지 않고, 살아있는 한 **하나의 월드에서 끊김 없이 계속 게임 진행**합니다. 수면 통합(`1,000스텝`마다)과 체크포인트 저장(`1,000스텝`마다)도 월드 리셋 없이 스텝 주기로 동작합니다.
@@ -103,8 +103,8 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
   - 4개 지속 월드 부팅 완료(~45초) 직후 4분할 실시간 창(`768×512`)과 브라우저 중계(`http://127.0.0.1:8080`)가 열려 4개 월드를 동시에 시청할 수 있습니다.
   - 뷰어 창에서 `Q`를 누르거나 창을 닫아도 학습은 중단되지 않고 계속 진행됩니다.
 - **영상 편집용 FHD 60fps 유튜브각 자동 하이라이트 클립 (`Worker 0`)**:
-  - `Worker 0`만 네이티브 `1920×1080`으로 렌더링하며, 평소엔 직전 ~8초 프레임을 메모리 링 버퍼에만 유지합니다(클립에 안 쓰이는 장면은 디스크에 절대 저장하지 않음).
-  - 아래 유튜브각 이벤트 발생 시에만 HUD 없는 순수 풀화면 영상을 **정확한 `1920×1080`, `60fps` (H.264 `yuv420p`, CRF 18)** 로 `videos/<run_name>/achievements/`에 비동기 저장하고, 편집 인덱스 파일(`clip_manifest.jsonl`)을 함께 기록합니다:
+  - `Worker 0`만 네이티브 `1920×1080` (`GuiScale=3.0`)으로 렌더링하며, 평소엔 직전 **30초(600틱)** 프레임을 고화질 JPEG(Q=95) 메모리 링 버퍼(~120 MB)에만 유지합니다(클립에 안 쓰이는 장면은 디스크에 절대 저장하지 않음).
+  - 아래 유튜브각 이벤트 발생 시에만 **이전 30초 + 이후 30초(총 60초)** 의 HUD 없는 순수 풀화면 영상을 **정확한 `1920×1080`, `60fps` (H.264 `yuv420p`, CRF 18)** 로 `videos/<run_name>/achievements/`에 비동기 저장하고, 편집 인덱스 파일(`clip_manifest.jsonl`)을 함께 기록합니다:
     - **초반 인트로**: 첫 스폰(`intro_01_first_spawn`, Step 60) + 초반 방황(`intro_02_early_wandering`, Step 360)
     - **생존·위기·사망**: 체력 감소(`damage_hurt`), 빈사 위기(`danger_low_hp`), 사망(`death`)
     - **전투**: 몹/동물 첫 타격(`combat_first_hit`), 처치(`kill_*`)
@@ -119,11 +119,11 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 학습된 체크포인트(`latest.pt` 또는 특정 시점 `step_XXXXXXX.pt`)를 불러와 **학습 없이 AI가 1배속 실시간으로 플레이하는 모습**을 구경하거나 OBS / MP4로 녹화할 수 있습니다.
 
 ```powershell
-# 최신 체크포인트(checkpoints/mc_progress_v2/latest.pt)로 1배속 FHD 관전
+# 최신 체크포인트(checkpoints/main/latest.pt)로 1배속 FHD 관전
 .\run_watch.bat
 
 # 특정 시점 체크포인트로 Before & After 비교 관전
-.\run_watch.bat --checkpoint checkpoints\mc_progress_v2\step_0010000.pt
+.\run_watch.bat --checkpoint checkpoints\main\step_0010000.pt
 
 # 관전하면서 1080p 60fps MP4로 직접 저장
 .\run_watch.bat --record videos\showcase_10k.mp4

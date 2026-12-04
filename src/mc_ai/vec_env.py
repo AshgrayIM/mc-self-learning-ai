@@ -76,15 +76,15 @@ def _make_w0_recorder(cfg: Dict[str, Any], recorded_highlights: Set[str]):
     from mc_ai.highlight_recorder import AchievementHighlightRecorder
 
     project_root = Path(__file__).resolve().parent.parent.parent
-    run_name = str(cfg.get("run_name", "mc_progress_v2"))
+    run_name = str(cfg.get("run_name", "main"))
     out_dir = project_root / "videos" / run_name / "achievements"
     return AchievementHighlightRecorder(
         output_dir=out_dir,
         target_resolution=(int(cfg.get("w0_clip_width", 1920)), int(cfg.get("w0_clip_height", 1080))),
         source_tick_fps=20,
         output_fps=int(cfg.get("highlight_fps", 60)),
-        pre_ticks=int(cfg.get("highlight_pre_ticks", 160)),
-        post_ticks=int(cfg.get("highlight_post_ticks", 120)),
+        pre_ticks=int(cfg.get("highlight_pre_ticks", 600)),
+        post_ticks=int(cfg.get("highlight_post_ticks", 600)),
         recorded_achievements=recorded_highlights,
     )
 
@@ -184,7 +184,7 @@ def _worker_main(
                         "max_displacement": round(float(prog["max_displacement"]), 1),
                     }
                     for ev in clip_events:
-                        post_override = 20 if ev.category == "death" else None
+                        post_override = 100 if ev.category == "death" else None
                         if recorder.trigger(
                             ev.key,
                             global_step,
@@ -343,7 +343,7 @@ class SingleMinecraftVecEnv:
                 "max_displacement": round(float(prog["max_displacement"]), 1),
             }
             for ev in clip_events:
-                post_override = 20 if ev.category == "death" else None
+                post_override = 100 if ev.category == "death" else None
                 if self.recorder.trigger(
                     ev.key,
                     global_step,

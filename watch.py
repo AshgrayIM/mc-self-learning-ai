@@ -60,7 +60,7 @@ def parse_args() -> argparse.Namespace:
 
 def watch(args: argparse.Namespace) -> None:
     cfg = load_yaml_config(Path(args.config))
-    run_name = args.run_name or str(cfg.get("run_name", "mc_progress_v2"))
+    run_name = args.run_name or str(cfg.get("run_name", "main"))
     ckpt_path = Path(args.checkpoint) if args.checkpoint else (PROJECT_ROOT / "checkpoints" / run_name / "latest.pt")
 
     if not ckpt_path.exists():

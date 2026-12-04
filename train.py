@@ -1,4 +1,4 @@
-"""Continuous-World Self-Progressing Minecraft AI Trainer (v2.2).
+"""Continuous-World Self-Learning Minecraft AI Trainer.
 
 Features:
 - Continuous Worlds: never resets worlds on short timers; each world persists until death.
@@ -92,7 +92,7 @@ def merge_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def train(cfg: Dict[str, Any], resume: bool = True) -> None:
-    run_name = str(cfg.get("run_name", "mc_progress_v2"))
+    run_name = str(cfg.get("run_name", "main"))
     num_envs = max(1, int(cfg.get("num_envs", 4)))
     total_steps_target = int(cfg.get("total_steps", 50_000))
     warmup_steps = int(cfg.get("warmup_steps", 256))
@@ -111,7 +111,7 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
     achievements_video_dir = PROJECT_ROOT / "videos" / run_name / "achievements"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== Starting Continuous-World Minecraft AI (v2.2): {run_name} ===")
+    print(f"=== Starting Continuous-World Minecraft AI: {run_name} ===")
     print(f"Device:          {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
     print(
         f"Parallel Worlds: {num_envs} (continuous) | "

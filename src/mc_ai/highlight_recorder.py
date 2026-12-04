@@ -1,4 +1,4 @@
-"""Asynchronous FHD (1920x1080) 60fps clean-gameplay highlight recorder for first-time achievements."""
+"""Asynchronous FHD (1920x1080) 60fps clean-gameplay highlight recorder (30s pre + 30s post, JPEG Q=95 RAM buffer)."""
 
 from __future__ import annotations
 
@@ -26,28 +26,29 @@ class _PendingClip:
     category: str
     label: str
     step: int
-    frames: List[np.ndarray] = field(default_factory=list)
-    remaining_post_frames: int = 120
+    frames_jpeg: List[bytes] = field(default_factory=list)
+    remaining_post_frames: int = 600
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class AchievementHighlightRecorder:
-    """In-worker rolling ring buffer that saves clean FHD 60fps MP4 clips ONLY on first achievements.
+    """In-worker rolling ring buffer saving clean FHD 60fps MP4 clips (default 30s pre + 30s post).
 
-    - Stores raw clean gameplay frames (no HUD overlays) in RAM only; unused frames are discarded
-      automatically and never written to disk.
-    - On first achievement trigger, captures [pre_ticks] + [post_ticks] and encodes asynchronously
-      in a background thread to exact 1920x1080 @ 60fps (H.264 yuv420p, CRF 18) for Premiere/DaVinci.
+    - Compresses buffered 1080p frames in RAM as visually lossless JPEG (quality=95, ~200 KB/frame)
+      so a full 30-second (600-tick) rolling buffer uses only ~120 MB RAM instead of 3.7 GB.
+    - Unused scenes cycle out of RAM automatically and are NEVER written to disk.
+    - On trigger, encodes asynchronously to exact 1920x1080 @ 60fps (H.264 yuv420p, CRF 18).
     """
 
     def __init__(
         self,
         output_dir: Path,
-        target_resolution: Tuple[int, int] = (1920, 1080),  # (width, height)
+        target_resolution: Tuple[int, int] = (1920, 1080),
         source_tick_fps: int = 20,
         output_fps: int = 60,
-        pre_ticks: int = 160,    # ~8s before achievement at 20 ticks/s
-        post_ticks: int = 120,   # ~6s after achievement at 20 ticks/s
+        pre_ticks: int = 600,    # 30s before event at 20 ticks/s
+        post_ticks: int = 600,   # 30s after event at 20 ticks/s
+        jpeg_quality: int = 95,
         recorded_achievements: Optional[Set[str]] = None,
     ):
         self.output_dir = Path(output_dir)
@@ -57,8 +58,9 @@ class AchievementHighlightRecorder:
         self.frame_repeat = max(1, int(round(self.output_fps / self.source_tick_fps)))
         self.pre_ticks = max(1, int(pre_ticks))
         self.post_ticks = max(1, int(post_ticks))
+        self.jpeg_quality = int(jpeg_quality)
 
-        self._ring: deque[np.ndarray] = deque(maxlen=self.pre_ticks)
+        self._ring: deque[bytes] = deque(maxlen=self.pre_ticks)
         self._pending: List[_PendingClip] = []
         self._threads: List[threading.Thread] = []
         self.recorded_achievements: Set[str] = set(recorded_achievements or set())
@@ -70,18 +72,22 @@ class AchievementHighlightRecorder:
         return len(self._pending) > 0
 
     def push_tick_frame(self, raw_rgb: np.ndarray) -> None:
-        """Store one clean Minecraft tick frame in RAM ring buffer and advance any active clips."""
+        """Compress one clean Minecraft tick frame to JPEG Q=95 in RAM and advance active clips."""
         if raw_rgb is None:
             return
-        frame = raw_rgb.copy()
-        self._ring.append(frame)
+        bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+        if not ok:
+            return
+        jpg_bytes = buf.tobytes()
+        self._ring.append(jpg_bytes)
 
         if not self._pending:
             return
 
         still_pending: List[_PendingClip] = []
         for clip in self._pending:
-            clip.frames.append(frame)
+            clip.frames_jpeg.append(jpg_bytes)
             clip.remaining_post_frames -= 1
             if clip.remaining_post_frames <= 0:
                 self._spawn_encoder(clip)
@@ -107,7 +113,7 @@ class AchievementHighlightRecorder:
             category=category,
             label=label or achievement_key,
             step=int(global_step),
-            frames=list(self._ring),
+            frames_jpeg=list(self._ring),
             remaining_post_frames=post_ticks_override if post_ticks_override is not None else self.post_ticks,
             metadata=dict(metadata or {}),
         )
@@ -117,18 +123,17 @@ class AchievementHighlightRecorder:
     def flush(self) -> List[str]:
         """Finalize any active clips and wait for background FFmpeg threads before exit."""
         for clip in self._pending:
-            if clip.frames:
+            if clip.frames_jpeg:
                 self._spawn_encoder(clip)
         self._pending.clear()
 
         for t in self._threads:
-            t.join(timeout=60)
+            t.join(timeout=120)
         self._threads.clear()
         with self._lock:
             return list(self.saved_files)
 
     def _spawn_encoder(self, clip: _PendingClip) -> None:
-        # Clean up finished threads
         self._threads = [t for t in self._threads if t.is_alive()]
         thread = threading.Thread(target=self._encode_clip, args=(clip,), daemon=False)
         thread.start()
@@ -149,16 +154,19 @@ class AchievementHighlightRecorder:
                 macro_block_size=8,
                 ffmpeg_params=["-crf", "18", "-preset", "fast", "-movflags", "+faststart"],
             ) as writer:
-                for raw in clip.frames:
-                    if raw.shape[1] != self.target_w or raw.shape[0] != self.target_h:
-                        out_frame = cv2.resize(raw, (self.target_w, self.target_h), interpolation=cv2.INTER_LANCZOS4)
-                    else:
-                        out_frame = raw
+                for jpg_bytes in clip.frames_jpeg:
+                    arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if bgr is None:
+                        continue
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    if rgb.shape[1] != self.target_w or rgb.shape[0] != self.target_h:
+                        rgb = cv2.resize(rgb, (self.target_w, self.target_h), interpolation=cv2.INTER_LANCZOS4)
                     for _ in range(self.frame_repeat):
-                        writer.append_data(out_frame)
+                        writer.append_data(rgb)
 
             size_mb = out_path.stat().st_size / (1024 * 1024)
-            out_frames = len(clip.frames) * self.frame_repeat
+            out_frames = len(clip.frames_jpeg) * self.frame_repeat
             manifest_entry = {
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "step": clip.step,
@@ -180,8 +188,8 @@ class AchievementHighlightRecorder:
 
             print(
                 f"  [FHD 60fps CLIP SAVED] [{clip.category}] {clip.label} "
-                f"({len(clip.frames)} ticks -> {out_frames} frames @ {self.output_fps}fps, "
-                f"{size_mb:.2f} MB) -> {out_path.name}",
+                f"({len(clip.frames_jpeg)} ticks -> {out_frames} frames @ {self.output_fps}fps, "
+                f"{round(out_frames / max(self.output_fps, 1), 1)}s, {size_mb:.2f} MB) -> {out_path.name}",
                 flush=True,
             )
         except Exception as exc:

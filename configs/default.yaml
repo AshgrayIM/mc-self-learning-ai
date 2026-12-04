@@ -1,5 +1,5 @@
-# Continuous-World Self-Progressing Minecraft AI Configuration (v2.2)
-run_name: mc_progress_v2
+# Continuous-World Self-Learning Minecraft AI Configuration
+run_name: main
 env_id: MineRLProgress64-v0
 obs_size: 64
 render_size: 256
@@ -16,14 +16,14 @@ num_envs: 4
 worker_stagger_sec: 2.0
 use_amp: true
 
-# Worker 0 clean FHD 60fps highlight clip recording (first-time achievements ONLY; unused scenes never saved)
+# Worker 0 clean FHD 60fps highlight clip recording (30s pre + 30s post, YouTube triggers ONLY)
 enable_fhd_clips: true
 w0_clip_width: 1920
 w0_clip_height: 1080
 w0_gui_scale: 3.0
 highlight_fps: 60
-highlight_pre_ticks: 160    # ~8s before achievement (at 20 ticks/s)
-highlight_post_ticks: 120   # ~6s after achievement (at 20 ticks/s)
+highlight_pre_ticks: 600    # 30s before event (at 20 ticks/s)
+highlight_post_ticks: 600   # 30s after event (at 20 ticks/s)
 
 # Step-based schedule (no episode reset needed)
 total_steps: 50000
