@@ -1,4 +1,4 @@
-"""Vectorized Minecraft environment runner (single-process or multi-process parallel MineRL instances)."""
+"""Vectorized continuous-world Minecraft runner with Worker-0 native FHD 60fps highlight recording & N-way live thumbnails."""
 
 from __future__ import annotations
 
@@ -8,20 +8,20 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
 
 @dataclass
 class VecStepResult:
-    obs_stacks: np.ndarray            # (N, S, 64, 64, 3) uint8
-    povs: np.ndarray                  # (N, 64, 64, 3) uint8
+    obs_stacks: np.ndarray                 # (N, S, 64, 64, 3) uint8
+    povs: np.ndarray                       # (N, 64, 64, 3) uint8
+    preview_povs: Optional[np.ndarray]     # (N, 256, 256, 3) uint8 for 2x2 live multiview
     extrinsic_rewards: List[float]
     progression_rewards: List[float]
     dones: List[bool]
     infos: List[Dict[str, Any]]
-    worker0_raw_pov: Optional[np.ndarray]
 
 
 def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
@@ -35,11 +35,19 @@ def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
     from mc_ai.env_spec import PROGRESS_ENV_ID, make_exploration_env
     from mc_ai.progression import ProgressionRewardTracker
 
+    # Worker 0 renders at native FHD (1920x1080) for clean 60fps achievement clips;
+    # Workers 1..N render at fast 256x256 for high-speed parallel experience collection.
+    if worker_idx == 0 and bool(cfg.get("enable_fhd_clips", True)):
+        render_res = (int(cfg.get("w0_clip_width", 1920)), int(cfg.get("w0_clip_height", 1080)))
+    else:
+        rs = int(cfg.get("render_size", 256))
+        render_res = (rs, rs)
+
     base_env = make_exploration_env(
         env_id=str(cfg.get("env_id", PROGRESS_ENV_ID)),
         obs_size=int(cfg.get("obs_size", 64)),
-        render_resolution=(int(cfg.get("render_size", 256)), int(cfg.get("render_size", 256))),
-        max_episode_steps=None,  # Continuous world: never force-reset by step limit
+        render_resolution=render_res,
+        max_episode_steps=None,  # Continuous world: never force-reset by timer
         frame_stack=int(cfg.get("frame_stack", 4)),
     )
     env = DiscreteExplorationWrapper(
@@ -49,7 +57,7 @@ def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
         pitch_max=float(cfg.get("pitch_max", 45.0)),
     )
     tracker = ProgressionRewardTracker()
-    return base_env, env, tracker
+    return base_env, env, tracker, render_res
 
 
 def _get_resize_wrapper(env):
@@ -61,10 +69,32 @@ def _get_resize_wrapper(env):
     return None
 
 
-def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool) -> None:
+def _make_w0_recorder(cfg: Dict[str, Any], recorded_highlights: Set[str]):
+    from mc_ai.highlight_recorder import AchievementHighlightRecorder
+
+    project_root = Path(__file__).resolve().parent.parent.parent
+    run_name = str(cfg.get("run_name", "mc_progress_v2"))
+    out_dir = project_root / "videos" / run_name / "achievements"
+    return AchievementHighlightRecorder(
+        output_dir=out_dir,
+        target_resolution=(int(cfg.get("w0_clip_width", 1920)), int(cfg.get("w0_clip_height", 1080))),
+        source_tick_fps=20,
+        output_fps=int(cfg.get("highlight_fps", 60)),
+        pre_ticks=int(cfg.get("highlight_pre_ticks", 160)),
+        post_ticks=int(cfg.get("highlight_post_ticks", 120)),
+        recorded_achievements=recorded_highlights,
+    )
+
+
+def _worker_main(
+    conn,
+    cfg: Dict[str, Any],
+    worker_idx: int,
+    send_preview: bool,
+    recorded_highlights: Set[str],
+) -> None:
     import traceback
 
-    # Isolate each Minecraft JVM in C:\workspace\...\mc_cache\tmp_instances (avoids filling Z:\Temp)
     project_root = Path(__file__).resolve().parent.parent.parent
     tmp_root = project_root / "mc_cache" / "tmp_instances"
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -77,13 +107,20 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
         time.sleep(worker_idx * stagger_sec)
 
     env = None
+    recorder = None
     try:
-        print(f"  [Worker {worker_idx}] Launching isolated Minecraft instance...", flush=True)
         t0 = time.time()
-        base_env, env, tracker = _build_worker_env(cfg, worker_idx)
+        base_env, env, tracker, render_res = _build_worker_env(cfg, worker_idx)
+        print(
+            f"  [Worker {worker_idx}] Launching isolated Minecraft ({render_res[0]}x{render_res[1]})...",
+            flush=True,
+        )
         resize_wrapper = _get_resize_wrapper(base_env)
-        max_life_steps = int(cfg.get("max_life_steps", 0))  # 0 = infinite continuous world (reset only on death)
+        max_life_steps = int(cfg.get("max_life_steps", 0))
         life_steps = 0
+
+        if worker_idx == 0 and bool(cfg.get("enable_fhd_clips", True)):
+            recorder = _make_w0_recorder(cfg, recorded_highlights)
 
         while True:
             cmd, data = conn.recv()
@@ -91,25 +128,42 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                 obs = env.reset()
                 tracker.reset(obs)
                 life_steps = 0
-                raw_pov = resize_wrapper.last_raw_pov if (send_raw_pov and resize_wrapper is not None) else None
-                print(f"  [Worker {worker_idx}] Ready! ({time.time() - t0:.1f}s)", flush=True)
+                if recorder is not None and resize_wrapper is not None:
+                    recorder.push_tick_frame(resize_wrapper.last_raw_pov)
+                raw_shape = resize_wrapper.last_raw_pov.shape if (resize_wrapper and resize_wrapper.last_raw_pov is not None) else None
+                print(
+                    f"  [Worker {worker_idx}] Ready! ({time.time() - t0:.1f}s, native={raw_shape})",
+                    flush=True,
+                )
+                preview = resize_wrapper.last_preview_pov if (send_preview and resize_wrapper is not None) else None
                 conn.send(
                     (
                         "ok",
                         (
                             obs["pov_stack"],
                             obs["pov"],
-                            raw_pov,
+                            preview,
                             {"pitch": float(obs.get("location_stats", {}).get("pitch", 0.0))},
                         ),
                     )
                 )
             elif cmd == "step":
-                action = int(data)
-                next_obs, ext_r, env_done, info = env.step(action)
+                action, global_step = data
+
+                def _on_tick(tick_obs: dict, act_name: str) -> None:
+                    if recorder is not None and resize_wrapper is not None:
+                        recorder.push_tick_frame(resize_wrapper.last_raw_pov)
+
+                next_obs, ext_r, env_done, info = env.step(int(action), on_tick=_on_tick if recorder is not None else None)
                 life_steps += 1
                 prog = tracker.step(next_obs)
                 done = bool(env_done or (max_life_steps > 0 and life_steps >= max_life_steps))
+
+                triggered_clips: List[str] = []
+                if recorder is not None:
+                    for achv in prog["newly_discovered"]:
+                        if recorder.trigger(achv, global_step):
+                            triggered_clips.append(achv)
 
                 info_out: Dict[str, Any] = {
                     "action_name": info.get("action_name", "-"),
@@ -124,10 +178,13 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                     "spatial_reward": prog["spatial_reward"],
                     "discovery_reward": prog["discovery_reward"],
                     "newly_discovered": prog["newly_discovered"],
+                    "triggered_clips": triggered_clips,
+                    "is_recording_clip": recorder.is_recording if recorder is not None else False,
+                    "clips_saved_count": len(recorder.saved_files) if recorder is not None else 0,
                     "terminal_obs_stack": next_obs["pov_stack"],
                 }
 
-                raw_pov = resize_wrapper.last_raw_pov if (send_raw_pov and resize_wrapper is not None) else None
+                preview = resize_wrapper.last_preview_pov if (send_preview and resize_wrapper is not None) else None
                 pov_out = next_obs["pov"]
                 obs_stack_out = next_obs["pov_stack"]
 
@@ -147,19 +204,25 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                     life_steps = 0
                     obs_stack_out = reset_obs["pov_stack"]
                     pov_out = reset_obs["pov"]
-                    if send_raw_pov and resize_wrapper is not None:
-                        raw_pov = resize_wrapper.last_raw_pov
+                    if send_preview and resize_wrapper is not None:
+                        preview = resize_wrapper.last_preview_pov
 
                 conn.send(
                     (
                         "ok",
-                        (obs_stack_out, pov_out, float(ext_r), float(prog["progression_reward"]), done, info_out, raw_pov),
+                        (obs_stack_out, pov_out, preview, float(ext_r), float(prog["progression_reward"]), done, info_out),
                     )
                 )
             elif cmd == "close":
+                if recorder is not None:
+                    saved = recorder.flush()
+                    conn.send(("ok", saved))
+                else:
+                    conn.send(("ok", []))
                 break
     except KeyboardInterrupt:
-        pass
+        if recorder is not None:
+            recorder.flush()
     except Exception:
         tb = traceback.format_exc()
         print(f"  [Worker {worker_idx}] ERROR:\n{tb}", flush=True)
@@ -180,29 +243,53 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
 
 
 class SingleMinecraftVecEnv:
-    """In-process VecEnv wrapper for num_envs=1 (supports per-tick live callbacks with zero IPC overhead)."""
+    """In-process VecEnv wrapper for num_envs=1 with native FHD 60fps clip recorder."""
 
-    def __init__(self, cfg: Dict[str, Any]):
+    def __init__(self, cfg: Dict[str, Any], send_preview: bool = True, recorded_highlights: Optional[Set[str]] = None):
         self.num_envs = 1
         self.cfg = cfg
-        self.base_env, self.env, self.tracker = _build_worker_env(cfg, worker_idx=0)
+        self.send_preview = send_preview
+        self.base_env, self.env, self.tracker, self.render_res = _build_worker_env(cfg, worker_idx=0)
         self.resize_wrapper = _get_resize_wrapper(self.base_env)
         self.action_space = self.env.action_space
         self.max_life_steps = int(cfg.get("max_life_steps", 0))
         self.life_steps = 0
+        self.recorder = (
+            _make_w0_recorder(cfg, set(recorded_highlights or set()))
+            if bool(cfg.get("enable_fhd_clips", True))
+            else None
+        )
 
     def reset(self) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         obs = self.env.reset()
         self.tracker.reset(obs)
         self.life_steps = 0
-        raw_pov = self.resize_wrapper.last_raw_pov if self.resize_wrapper is not None else None
-        return obs["pov_stack"][None, ...], obs["pov"][None, ...], raw_pov
+        if self.recorder is not None and self.resize_wrapper is not None:
+            self.recorder.push_tick_frame(self.resize_wrapper.last_raw_pov)
+        preview = (
+            self.resize_wrapper.last_preview_pov[None, ...]
+            if (self.send_preview and self.resize_wrapper is not None and self.resize_wrapper.last_preview_pov is not None)
+            else None
+        )
+        return obs["pov_stack"][None, ...], obs["pov"][None, ...], preview
 
-    def step(self, actions: List[int], on_tick=None) -> VecStepResult:
-        next_obs, ext_r, env_done, info = self.env.step(int(actions[0]), on_tick=on_tick)
+    def step(self, actions: List[int], global_step: int = 0, on_tick=None) -> VecStepResult:
+        def _combined_tick(tick_obs: dict, act_name: str) -> None:
+            if self.recorder is not None and self.resize_wrapper is not None:
+                self.recorder.push_tick_frame(self.resize_wrapper.last_raw_pov)
+            if on_tick is not None:
+                on_tick(tick_obs, act_name)
+
+        next_obs, ext_r, env_done, info = self.env.step(int(actions[0]), on_tick=_combined_tick)
         self.life_steps += 1
         prog = self.tracker.step(next_obs)
         done = bool(env_done or (self.max_life_steps > 0 and self.life_steps >= self.max_life_steps))
+
+        triggered_clips: List[str] = []
+        if self.recorder is not None:
+            for achv in prog["newly_discovered"]:
+                if self.recorder.trigger(achv, global_step):
+                    triggered_clips.append(achv)
 
         info_out: Dict[str, Any] = {
             "action_name": info.get("action_name", "-"),
@@ -217,10 +304,17 @@ class SingleMinecraftVecEnv:
             "spatial_reward": prog["spatial_reward"],
             "discovery_reward": prog["discovery_reward"],
             "newly_discovered": prog["newly_discovered"],
+            "triggered_clips": triggered_clips,
+            "is_recording_clip": self.recorder.is_recording if self.recorder is not None else False,
+            "clips_saved_count": len(self.recorder.saved_files) if self.recorder is not None else 0,
             "terminal_obs_stack": next_obs["pov_stack"],
         }
 
-        raw_pov = self.resize_wrapper.last_raw_pov if self.resize_wrapper is not None else None
+        preview = (
+            self.resize_wrapper.last_preview_pov[None, ...]
+            if (self.send_preview and self.resize_wrapper is not None and self.resize_wrapper.last_preview_pov is not None)
+            else None
+        )
         obs_stack_out = next_obs["pov_stack"]
         pov_out = next_obs["pov"]
 
@@ -240,42 +334,54 @@ class SingleMinecraftVecEnv:
             self.life_steps = 0
             obs_stack_out = reset_obs["pov_stack"]
             pov_out = reset_obs["pov"]
-            if self.resize_wrapper is not None:
-                raw_pov = self.resize_wrapper.last_raw_pov
+            if self.send_preview and self.resize_wrapper is not None and self.resize_wrapper.last_preview_pov is not None:
+                preview = self.resize_wrapper.last_preview_pov[None, ...]
 
         return VecStepResult(
             obs_stacks=obs_stack_out[None, ...],
             povs=pov_out[None, ...],
+            preview_povs=preview,
             extrinsic_rewards=[float(ext_r)],
             progression_rewards=[float(prog["progression_reward"])],
             dones=[done],
             infos=[info_out],
-            worker0_raw_pov=raw_pov,
         )
 
-    def close(self) -> None:
+    def close(self) -> List[str]:
+        saved: List[str] = []
+        if self.recorder is not None:
+            saved = self.recorder.flush()
         self.env.close()
+        return saved
 
 
 class SubprocMinecraftVecEnv:
-    """Runs N isolated MineRL 1.0.2 instances in parallel using Windows spawn multiprocessing."""
+    """Runs N isolated continuous MineRL worlds in parallel (Worker 0 renders native FHD for clips)."""
 
-    def __init__(self, cfg: Dict[str, Any], num_envs: int, capture_worker0_raw: bool = True):
-        from mc_ai.action_space import EXPLORATION_ACTIONS
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        num_envs: int,
+        send_preview: bool = True,
+        recorded_highlights: Optional[Set[str]] = None,
+    ):
         import gym
+        from mc_ai.action_space import EXPLORATION_ACTIONS
 
         self.num_envs = int(num_envs)
         self.cfg = cfg
+        self.send_preview = send_preview
         self.action_space = gym.spaces.Discrete(len(EXPLORATION_ACTIONS))
         ctx = mp.get_context("spawn")
         self._parents = []
         self._procs = []
 
+        rec_set = set(recorded_highlights or set())
         for idx in range(self.num_envs):
             parent_conn, child_conn = ctx.Pipe()
             proc = ctx.Process(
                 target=_worker_main,
-                args=(child_conn, cfg, idx, capture_worker0_raw and idx == 0),
+                args=(child_conn, cfg, idx, send_preview, rec_set if idx == 0 else set()),
                 daemon=False,
             )
             proc.start()
@@ -296,38 +402,47 @@ class SubprocMinecraftVecEnv:
         results = [self._recv_checked(conn, i) for i, conn in enumerate(self._parents)]
         obs_stacks = np.stack([r[0] for r in results], axis=0)
         povs = np.stack([r[1] for r in results], axis=0)
-        worker0_raw = results[0][2]
-        return obs_stacks, povs, worker0_raw
+        previews = np.stack([r[2] for r in results], axis=0) if (self.send_preview and results[0][2] is not None) else None
+        return obs_stacks, povs, previews
 
-    def step(self, actions: List[int], on_tick=None) -> VecStepResult:
+    def step(self, actions: List[int], global_step: int = 0, on_tick=None) -> VecStepResult:
         for conn, act in zip(self._parents, actions):
-            conn.send(("step", int(act)))
+            conn.send(("step", (int(act), int(global_step))))
         results = [self._recv_checked(conn, i) for i, conn in enumerate(self._parents)]
         obs_stacks = np.stack([r[0] for r in results], axis=0)
         povs = np.stack([r[1] for r in results], axis=0)
-        ext_rewards = [r[2] for r in results]
-        prog_rewards = [r[3] for r in results]
-        dones = [r[4] for r in results]
-        infos = [r[5] for r in results]
-        worker0_raw = results[0][6]
+        previews = np.stack([r[2] for r in results], axis=0) if (self.send_preview and results[0][2] is not None) else None
+        ext_rewards = [r[3] for r in results]
+        prog_rewards = [r[4] for r in results]
+        dones = [r[5] for r in results]
+        infos = [r[6] for r in results]
         return VecStepResult(
             obs_stacks=obs_stacks,
             povs=povs,
+            preview_povs=previews,
             extrinsic_rewards=ext_rewards,
             progression_rewards=prog_rewards,
             dones=dones,
             infos=infos,
-            worker0_raw_pov=worker0_raw,
         )
 
-    def close(self) -> None:
-        for conn in self._parents:
+    def close(self) -> List[str]:
+        saved_all: List[str] = []
+        for idx, conn in enumerate(self._parents):
             try:
                 conn.send(("close", None))
             except Exception:
                 pass
+        for idx, conn in enumerate(self._parents):
+            try:
+                if conn.poll(timeout=60):
+                    status, payload = conn.recv()
+                    if status == "ok" and isinstance(payload, list):
+                        saved_all.extend(payload)
+            except Exception:
+                pass
         for proc in self._procs:
-            proc.join(timeout=15)
+            proc.join(timeout=20)
             if proc.is_alive():
                 proc.terminate()
         for conn in self._parents:
@@ -335,9 +450,20 @@ class SubprocMinecraftVecEnv:
                 conn.close()
             except Exception:
                 pass
+        return saved_all
 
 
-def make_vec_env(cfg: Dict[str, Any], num_envs: int = 1, capture_worker0_raw: bool = True):
+def make_vec_env(
+    cfg: Dict[str, Any],
+    num_envs: int = 1,
+    send_preview: bool = True,
+    recorded_highlights: Optional[Set[str]] = None,
+):
     if int(num_envs) <= 1:
-        return SingleMinecraftVecEnv(cfg)
-    return SubprocMinecraftVecEnv(cfg, num_envs=int(num_envs), capture_worker0_raw=capture_worker0_raw)
+        return SingleMinecraftVecEnv(cfg, send_preview=send_preview, recorded_highlights=recorded_highlights)
+    return SubprocMinecraftVecEnv(
+        cfg,
+        num_envs=int(num_envs),
+        send_preview=send_preview,
+        recorded_highlights=recorded_highlights,
+    )

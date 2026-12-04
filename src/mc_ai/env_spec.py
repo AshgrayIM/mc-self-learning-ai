@@ -98,12 +98,18 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
 
 
 class ResizePOVWrapper(gym.Wrapper):
-    """Resize obs['pov'] to (obs_size, obs_size, 3) uint8 while caching last_raw_pov for visualization."""
+    """Center-crop widescreen frames to square and resize obs['pov'] to (obs_size, obs_size, 3) uint8.
 
-    def __init__(self, env: gym.Env, obs_size: int = 64):
+    Preserves the full uncropped native frame in `last_raw_pov` (e.g., 1920x1080 for FHD clips)
+    and provides a fast 256x256 square thumbnail for multi-world live preview.
+    """
+
+    def __init__(self, env: gym.Env, obs_size: int = 64, preview_size: int = 256):
         super().__init__(env)
         self.obs_size = int(obs_size)
+        self.preview_size = int(preview_size)
         self.last_raw_pov: Optional[np.ndarray] = None
+        self.last_preview_pov: Optional[np.ndarray] = None
         if isinstance(env.observation_space, gym.spaces.Dict):
             spaces = dict(env.observation_space.spaces)
             spaces["pov"] = gym.spaces.Box(
@@ -112,10 +118,32 @@ class ResizePOVWrapper(gym.Wrapper):
             self.observation_space = gym.spaces.Dict(spaces)
 
     def _transform_obs(self, obs: dict) -> dict:
-        pov = obs["pov"]
-        self.last_raw_pov = pov
-        if pov.shape[0] != self.obs_size or pov.shape[1] != self.obs_size:
-            pov = cv2.resize(pov, (self.obs_size, self.obs_size), interpolation=cv2.INTER_AREA)
+        raw = obs["pov"]
+        self.last_raw_pov = raw
+        h, w = raw.shape[:2]
+
+        # Center-crop to square if rendered in 16:9 (e.g., 1920x1080) so AI 64x64 has zero aspect distortion
+        if w != h:
+            side = min(h, w)
+            y0 = (h - side) // 2
+            x0 = (w - side) // 2
+            sq = raw[y0 : y0 + side, x0 : x0 + side]
+        else:
+            sq = raw
+
+        if sq.shape[0] != self.preview_size or sq.shape[1] != self.preview_size:
+            self.last_preview_pov = np.ascontiguousarray(
+                cv2.resize(sq, (self.preview_size, self.preview_size), interpolation=cv2.INTER_AREA),
+                dtype=np.uint8,
+            )
+        else:
+            self.last_preview_pov = np.ascontiguousarray(sq, dtype=np.uint8)
+
+        if sq.shape[0] != self.obs_size or sq.shape[1] != self.obs_size:
+            pov = cv2.resize(sq, (self.obs_size, self.obs_size), interpolation=cv2.INTER_AREA)
+        else:
+            pov = sq
+
         out = dict(obs)
         out["pov"] = np.ascontiguousarray(pov, dtype=np.uint8)
         return out
@@ -185,11 +213,15 @@ def make_exploration_env(
 ) -> gym.Env:
     """Create a MineRL environment wrapped to output exact 64x64 RGB frames (and optional frame stack)."""
     if env_id in (DEFAULT_ENV_ID, PROGRESS_ENV_ID):
+        # Allow distinct resolutions (e.g., Worker 0 at 1920x1080, Workers 1..3 at 256x256)
+        spec_id = env_id if render_resolution == (256, 256) else f"{env_id.split('-v')[0]}_{render_resolution[0]}x{render_resolution[1]}-v0"
         register_exploration_env(
-            env_id=env_id,
+            env_id=spec_id,
             render_resolution=render_resolution,
             max_episode_steps=max_episode_steps,
+            enable_progression_stats=(env_id != DEFAULT_ENV_ID),
         )
+        env_id = spec_id
     env: gym.Env = gym.make(env_id)
     env = ResizePOVWrapper(env, obs_size=obs_size)
     if frame_stack > 1:

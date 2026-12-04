@@ -1,97 +1,160 @@
-"""Real-time gameplay & AI curiosity HUD viewer (OpenCV window + optional browser MJPEG stream)."""
+"""Real-time 2x2 Multi-World Gameplay & AI Curiosity HUD Viewer (OpenCV window + browser MJPEG stream)."""
 
 from __future__ import annotations
 
+import math
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
 
 
-def compose_hud_frame(
-    pov_64: np.ndarray,
-    raw_pov: Optional[np.ndarray] = None,
-    episode: int = 0,
+def _draw_tile(
+    tile_rgb: np.ndarray,
+    worker_idx: int,
+    info: Dict[str, Any],
+    is_fhd_worker: bool = False,
+    is_recording: bool = False,
+) -> np.ndarray:
+    """Render a 256x256 BGR worker tile with minimal non-intrusive status tag."""
+    if tile_rgb.shape[0] != 256 or tile_rgb.shape[1] != 256:
+        tile_rgb = cv2.resize(tile_rgb, (256, 256), interpolation=cv2.INTER_AREA)
+    bgr = cv2.cvtColor(tile_rgb, cv2.COLOR_RGB2BGR)
+
+    act = str(info.get("action_name", "-"))
+    mined = int(info.get("blocks_mined", 0))
+    disp = float(info.get("max_displacement", 0.0))
+    tag = f"W{worker_idx}" + (" [FHD]" if is_fhd_worker else "") + f" | M:{mined} | {disp:.0f}m | {act}"
+
+    cv2.rectangle(bgr, (0, 0), (256, 22), (16, 16, 16), -1)
+    cv2.putText(bgr, tag[:36], (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (235, 235, 235), 1, cv2.LINE_AA)
+
+    if is_recording:
+        cv2.rectangle(bgr, (162, 24), (252, 44), (20, 20, 120), -1)
+        cv2.circle(bgr, (172, 34), 4, (40, 40, 255), -1)
+        cv2.putText(bgr, "FHD REC", (181, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+
+    cv2.rectangle(bgr, (0, 0), (255, 255), (55, 55, 55), 1)
+    return bgr
+
+
+def compose_multiview_hud_frame(
+    preview_povs: np.ndarray,
+    w0_pov_64: np.ndarray,
+    worker_infos: List[Dict[str, Any]],
     step: int = 0,
     total_steps: int = 0,
-    action_name: str = "-",
+    sps: float = 0.0,
     curiosity_raw: float = 0.0,
     curiosity_norm: float = 0.0,
-    displacement: float = 0.0,
     epsilon: float = 0.0,
     sleep_cycles: int = 0,
-    blocks_mined: int = 0,
-    items_picked: int = 0,
-    unique_discoveries: int = 0,
-    num_envs: int = 1,
-    pitch: float = 0.0,
+    total_achievements: int = 0,
+    clips_saved: int = 0,
+    last_achievement: str = "-",
+    fhd_enabled: bool = True,
     status_banner: str = "",
 ) -> np.ndarray:
-    """Compose an RGB HUD dashboard frame (width=512, height=344).
-
-    Top half: [256x256 3D Render | 256x256 AI 64x64 Input (4x nearest)]
-    Bottom HUD: Episode/Step/Action/Displacement + live Curiosity meter bar.
+    """Compose a 768x512 RGB dashboard:
+    - Left (512x512): 2x2 grid of up to 4 parallel Minecraft worlds (or 1x1 upscaled for N=1)
+    - Right Top (256x256): Worker 0's 64x64 AI Vision Input (4x nearest)
+    - Right Bottom (256x256): Live Telemetry & Curiosity Gauge HUD
     """
-    ai_view = np.repeat(np.repeat(pov_64, 4, axis=0), 4, axis=1)
-    if raw_pov is not None and raw_pov.shape == ai_view.shape:
-        left_view = raw_pov
-    elif raw_pov is not None:
-        left_view = cv2.resize(raw_pov, (256, 256), interpolation=cv2.INTER_AREA)
+    n = preview_povs.shape[0]
+    if n == 1:
+        info0 = worker_infos[0] if worker_infos else {}
+        tile0 = _draw_tile(
+            preview_povs[0],
+            0,
+            info0,
+            is_fhd_worker=fhd_enabled,
+            is_recording=bool(info0.get("is_recording_clip", False)),
+        )
+        left_bgr = cv2.resize(tile0, (512, 512), interpolation=cv2.INTER_NEAREST)
     else:
-        left_view = ai_view
-
-    # Convert to BGR for OpenCV drawing, then return RGB at the end
-    top_rgb = np.concatenate([left_view, ai_view], axis=1)
-    top_bgr = cv2.cvtColor(top_rgb, cv2.COLOR_RGB2BGR)
-
-    # Subtle panel labels and divider
-    cv2.line(top_bgr, (256, 0), (256, 255), (60, 60, 60), 1)
-    cv2.rectangle(top_bgr, (4, 4), (168, 24), (15, 15, 15), -1)
-    cv2.putText(top_bgr, "3D View (256x256)", (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 235, 235), 1, cv2.LINE_AA)
-    cv2.rectangle(top_bgr, (260, 4), (424, 24), (15, 15, 15), -1)
-    cv2.putText(top_bgr, "AI Input (64x64)", (266, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 235, 255), 1, cv2.LINE_AA)
+        grid_cols = 2 if n <= 4 else math.ceil(math.sqrt(n))
+        grid_rows = math.ceil(n / grid_cols)
+        cell_w = 512 // grid_cols
+        cell_h = 512 // grid_rows
+        left_bgr = np.full((512, 512, 3), 18, dtype=np.uint8)
+        for idx in range(n):
+            info = worker_infos[idx] if idx < len(worker_infos) else {}
+            tile = _draw_tile(
+                preview_povs[idx],
+                idx,
+                info,
+                is_fhd_worker=(idx == 0 and fhd_enabled),
+                is_recording=(idx == 0 and bool(info.get("is_recording_clip", False))),
+            )
+            if cell_w != 256 or cell_h != 256:
+                tile = cv2.resize(tile, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+            r = idx // grid_cols
+            c = idx % grid_cols
+            left_bgr[r * cell_h : (r + 1) * cell_h, c * cell_w : (c + 1) * cell_w] = tile
 
     if status_banner:
-        cv2.rectangle(top_bgr, (36, 108), (476, 148), (20, 20, 50), -1)
-        cv2.rectangle(top_bgr, (36, 108), (476, 148), (90, 180, 255), 1)
-        cv2.putText(
-            top_bgr,
-            status_banner,
-            (52, 134),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 235, 130),
-            1,
-            cv2.LINE_AA,
-        )
+        cv2.rectangle(left_bgr, (28, 232), (484, 280), (18, 22, 56), -1)
+        cv2.rectangle(left_bgr, (28, 232), (484, 280), (80, 200, 255), 2)
+        cv2.putText(left_bgr, status_banner[:44], (40, 262), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (120, 240, 255), 1, cv2.LINE_AA)
 
-    hud = np.full((112, 512, 3), 22, dtype=np.uint8)
-    line1 = f"Life #{episode:<3d} | Step {step}/{total_steps} | Env x{num_envs} | Act: {action_name:<12s}"
-    line2 = f"Mined: {blocks_mined:3d} | Picked: {items_picked:3d} | Achv: {unique_discoveries:2d} | Disp: {displacement:5.1f}m | Pitch: {pitch:+4.0f}"
-    line3 = f"Curiosity: {curiosity_raw:.4f} (norm {curiosity_norm:.2f}) | Eps: {epsilon:.2f} | Sleep#{sleep_cycles}"
-    cv2.putText(hud, line1, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 235, 235), 1, cv2.LINE_AA)
-    cv2.putText(hud, line2, (10, 41), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (160, 245, 175), 1, cv2.LINE_AA)
-    cv2.putText(hud, line3, (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (170, 225, 255), 1, cv2.LINE_AA)
+    # Right top: W0 64x64 AI input (4x nearest -> 256x256)
+    ai_view_rgb = np.repeat(np.repeat(w0_pov_64, 4, axis=0), 4, axis=1)
+    ai_bgr = cv2.cvtColor(ai_view_rgb, cv2.COLOR_RGB2BGR)
+    cv2.rectangle(ai_bgr, (0, 0), (256, 22), (16, 16, 16), -1)
+    cv2.putText(ai_bgr, "W0 AI Input (64x64 RGB)", (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (120, 235, 255), 1, cv2.LINE_AA)
+    cv2.rectangle(ai_bgr, (0, 0), (255, 255), (55, 55, 55), 1)
 
-    # Live curiosity bar (0.0 ~ 3.0 normalized range)
-    bar_x, bar_y, bar_w, bar_h = 10, 74, 492, 18
-    cv2.rectangle(hud, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (48, 48, 48), -1)
+    # Right bottom: 256x256 telemetry HUD
+    tot_mined = sum(int(inf.get("blocks_mined", 0)) for inf in worker_infos)
+    tot_picked = sum(int(inf.get("items_picked", 0)) for inf in worker_infos)
+    tot_crafted = sum(int(inf.get("items_crafted", 0)) for inf in worker_infos)
+    tot_cells = sum(int(inf.get("visited_cells", 0)) for inf in worker_infos)
+    max_disp = max((float(inf.get("max_displacement", 0.0)) for inf in worker_infos), default=0.0)
+    w0_rec = bool(worker_infos[0].get("is_recording_clip", False)) if worker_infos else False
+
+    hud = np.full((256, 256, 3), 22, dtype=np.uint8)
+    cv2.rectangle(hud, (0, 0), (255, 255), (55, 55, 55), 1)
+
+    lines = [
+        (f"Worlds: x{n} (Continuous)", (235, 235, 235)),
+        (f"Step: {step:,} / {total_steps:,}", (235, 235, 235)),
+        (f"Speed: {sps:5.1f} dec/s", (190, 230, 255)),
+        (f"Mined: {tot_mined:4d}  Picked: {tot_picked:3d}", (160, 245, 175)),
+        (f"Craft: {tot_crafted:4d}  Cells:  {tot_cells:3d}", (160, 245, 175)),
+        (f"Max Disp: {max_disp:5.1f}m", (190, 230, 255)),
+        (f"Achv: {total_achievements:2d}   1080p Clips: {clips_saved}", (110, 230, 255)),
+        (f"Last: {last_achievement[:24]}", (140, 215, 255)),
+        (f"Eps: {epsilon:.2f}   Sleep #{sleep_cycles}", (220, 220, 220)),
+        (f"Cur: {curiosity_raw:.4f} (norm {curiosity_norm:.2f})", (170, 225, 255)),
+    ]
+    y = 22
+    for text, color in lines:
+        cv2.putText(hud, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+        y += 19
+
+    # Curiosity gauge bar
+    bx, by, bw, bh = 10, 214, 236, 16
+    cv2.rectangle(hud, (bx, by), (bx + bw, by + bh), (48, 48, 48), -1)
     fill_ratio = min(max(curiosity_norm / 3.0, 0.0), 1.0)
-    fill_w = int(bar_w * fill_ratio)
+    fill_w = int(bw * fill_ratio)
     bar_color = (70, 210, 120) if fill_ratio < 0.6 else (50, 180, 255)
     if fill_w > 0:
-        cv2.rectangle(hud, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), bar_color, -1)
-    cv2.rectangle(hud, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (110, 110, 110), 1)
-    cv2.putText(hud, "Curiosity Signal  [Press Q to hide window]", (16, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (245, 245, 245), 1, cv2.LINE_AA)
+        cv2.rectangle(hud, (bx, by), (bx + fill_w, by + bh), bar_color, -1)
+    cv2.rectangle(hud, (bx, by), (bx + bw, by + bh), (110, 110, 110), 1)
 
-    canvas_bgr = np.concatenate([top_bgr, hud], axis=0)
+    footer = "FHD 60fps REC ACTIVE" if w0_rec else "[Q] Hide Window (keeps training)"
+    fcolor = (80, 90, 255) if w0_rec else (175, 175, 175)
+    cv2.putText(hud, footer, (10, 246), cv2.FONT_HERSHEY_SIMPLEX, 0.38, fcolor, 1, cv2.LINE_AA)
+
+    right_bgr = np.concatenate([ai_bgr, hud], axis=0)
+    canvas_bgr = np.concatenate([left_bgr, right_bgr], axis=1)
     return cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
 
 
 class _MJPEGServer:
-    """Lightweight stdlib HTTP server streaming the live HUD frame to a web browser."""
+    """Lightweight stdlib HTTP server streaming the live multi-world dashboard to a browser."""
 
     def __init__(self, port: int):
         self.port = int(port)
@@ -120,10 +183,10 @@ class _MJPEGServer:
             def do_GET(self):
                 if self.path == "/" or self.path == "/index.html":
                     html = (
-                        b"<html><head><title>Minecraft AI Live</title>"
-                        b"<style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:20px;}"
-                        b"img{border:2px solid #444;max-width:95vw;height:auto;}</style></head>"
-                        b"<body><h2>Minecraft 64x64 Self-Learning AI - Live View</h2>"
+                        b"<html><head><title>Minecraft AI 4-World Live</title>"
+                        b"<style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:16px;}"
+                        b"img{border:2px solid #444;max-width:96vw;height:auto;}</style></head>"
+                        b"<body><h2>Minecraft Self-Learning AI - Multi-World Live View</h2>"
                         b"<img src='/stream.mjpg'/></body></html>"
                     )
                     self.send_response(200)
@@ -167,30 +230,29 @@ class _MJPEGServer:
 
 
 class LiveMonitorViewer:
-    """Manages an interactive OpenCV preview window and/or local browser MJPEG stream."""
+    """Manages an interactive OpenCV multi-world preview window and/or local browser MJPEG stream."""
 
     def __init__(
         self,
         enable_window: bool = True,
         web_port: int = 0,
-        window_name: str = "Minecraft 64x64 Self-Learning AI (Live)",
-        display_scale: float = 1.5,
+        window_name: str = "Minecraft Self-Learning AI - 4-World Live",
+        display_scale: float = 1.25,
     ):
         self.enable_window = bool(enable_window)
         self.window_name = window_name
-        self.display_scale = display_scale
         self._window_open = False
         self._web_server: Optional[_MJPEGServer] = None
 
         if self.enable_window:
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-            cv2.resizeWindow(self.window_name, int(512 * display_scale), int(368 * display_scale))
+            cv2.resizeWindow(self.window_name, int(768 * display_scale), int(512 * display_scale))
             self._window_open = True
 
         if web_port and web_port > 0:
             self._web_server = _MJPEGServer(web_port)
             self._web_server.start()
-            print(f"[LIVE WEB] Open http://127.0.0.1:{web_port} in your browser to watch live!")
+            print(f"[LIVE WEB] Open http://127.0.0.1:{web_port} in your browser to watch all worlds live!")
 
     @property
     def active(self) -> bool:
