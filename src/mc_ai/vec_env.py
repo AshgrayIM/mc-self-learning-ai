@@ -39,7 +39,7 @@ def _build_worker_env(cfg: Dict[str, Any], worker_idx: int):
         env_id=str(cfg.get("env_id", PROGRESS_ENV_ID)),
         obs_size=int(cfg.get("obs_size", 64)),
         render_resolution=(int(cfg.get("render_size", 256)), int(cfg.get("render_size", 256))),
-        max_episode_steps=int(cfg.get("episode_steps", 250)) * max(int(cfg.get("action_repeat", 4)), 12) + 100,
+        max_episode_steps=None,  # Continuous world: never force-reset by step limit
         frame_stack=int(cfg.get("frame_stack", 4)),
     )
     env = DiscreteExplorationWrapper(
@@ -82,15 +82,15 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
         t0 = time.time()
         base_env, env, tracker = _build_worker_env(cfg, worker_idx)
         resize_wrapper = _get_resize_wrapper(base_env)
-        episode_steps_limit = int(cfg.get("episode_steps", 250))
-        ep_steps = 0
+        max_life_steps = int(cfg.get("max_life_steps", 0))  # 0 = infinite continuous world (reset only on death)
+        life_steps = 0
 
         while True:
             cmd, data = conn.recv()
             if cmd == "reset":
                 obs = env.reset()
                 tracker.reset(obs)
-                ep_steps = 0
+                life_steps = 0
                 raw_pov = resize_wrapper.last_raw_pov if (send_raw_pov and resize_wrapper is not None) else None
                 print(f"  [Worker {worker_idx}] Ready! ({time.time() - t0:.1f}s)", flush=True)
                 conn.send(
@@ -107,13 +107,14 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
             elif cmd == "step":
                 action = int(data)
                 next_obs, ext_r, env_done, info = env.step(action)
-                ep_steps += 1
+                life_steps += 1
                 prog = tracker.step(next_obs)
-                done = bool(env_done or ep_steps >= episode_steps_limit)
+                done = bool(env_done or (max_life_steps > 0 and life_steps >= max_life_steps))
 
                 info_out: Dict[str, Any] = {
                     "action_name": info.get("action_name", "-"),
                     "pitch": float(info.get("pitch", 0.0)),
+                    "life_steps": life_steps,
                     "blocks_mined": prog["blocks_mined"],
                     "items_picked": prog["items_picked"],
                     "items_crafted": prog["items_crafted"],
@@ -122,6 +123,7 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                     "max_displacement": prog["max_displacement"],
                     "spatial_reward": prog["spatial_reward"],
                     "discovery_reward": prog["discovery_reward"],
+                    "newly_discovered": prog["newly_discovered"],
                     "terminal_obs_stack": next_obs["pov_stack"],
                 }
 
@@ -130,9 +132,9 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                 obs_stack_out = next_obs["pov_stack"]
 
                 if done:
-                    info_out["episode_summary"] = {
+                    info_out["death_summary"] = {
                         "worker_idx": worker_idx,
-                        "survival_steps": ep_steps,
+                        "survival_steps": life_steps,
                         "max_displacement": prog["max_displacement"],
                         "visited_cells": prog["visited_cells"],
                         "blocks_mined": prog["blocks_mined"],
@@ -142,7 +144,7 @@ def _worker_main(conn, cfg: Dict[str, Any], worker_idx: int, send_raw_pov: bool)
                     }
                     reset_obs = env.reset()
                     tracker.reset(reset_obs)
-                    ep_steps = 0
+                    life_steps = 0
                     obs_stack_out = reset_obs["pov_stack"]
                     pov_out = reset_obs["pov"]
                     if send_raw_pov and resize_wrapper is not None:
@@ -186,25 +188,26 @@ class SingleMinecraftVecEnv:
         self.base_env, self.env, self.tracker = _build_worker_env(cfg, worker_idx=0)
         self.resize_wrapper = _get_resize_wrapper(self.base_env)
         self.action_space = self.env.action_space
-        self.episode_steps_limit = int(cfg.get("episode_steps", 250))
-        self.ep_steps = 0
+        self.max_life_steps = int(cfg.get("max_life_steps", 0))
+        self.life_steps = 0
 
     def reset(self) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         obs = self.env.reset()
         self.tracker.reset(obs)
-        self.ep_steps = 0
+        self.life_steps = 0
         raw_pov = self.resize_wrapper.last_raw_pov if self.resize_wrapper is not None else None
         return obs["pov_stack"][None, ...], obs["pov"][None, ...], raw_pov
 
     def step(self, actions: List[int], on_tick=None) -> VecStepResult:
         next_obs, ext_r, env_done, info = self.env.step(int(actions[0]), on_tick=on_tick)
-        self.ep_steps += 1
+        self.life_steps += 1
         prog = self.tracker.step(next_obs)
-        done = bool(env_done or self.ep_steps >= self.episode_steps_limit)
+        done = bool(env_done or (self.max_life_steps > 0 and self.life_steps >= self.max_life_steps))
 
         info_out: Dict[str, Any] = {
             "action_name": info.get("action_name", "-"),
             "pitch": float(info.get("pitch", 0.0)),
+            "life_steps": self.life_steps,
             "blocks_mined": prog["blocks_mined"],
             "items_picked": prog["items_picked"],
             "items_crafted": prog["items_crafted"],
@@ -213,6 +216,7 @@ class SingleMinecraftVecEnv:
             "max_displacement": prog["max_displacement"],
             "spatial_reward": prog["spatial_reward"],
             "discovery_reward": prog["discovery_reward"],
+            "newly_discovered": prog["newly_discovered"],
             "terminal_obs_stack": next_obs["pov_stack"],
         }
 
@@ -221,9 +225,9 @@ class SingleMinecraftVecEnv:
         pov_out = next_obs["pov"]
 
         if done:
-            info_out["episode_summary"] = {
+            info_out["death_summary"] = {
                 "worker_idx": 0,
-                "survival_steps": self.ep_steps,
+                "survival_steps": self.life_steps,
                 "max_displacement": prog["max_displacement"],
                 "visited_cells": prog["visited_cells"],
                 "blocks_mined": prog["blocks_mined"],
@@ -233,7 +237,7 @@ class SingleMinecraftVecEnv:
             }
             reset_obs = self.env.reset()
             self.tracker.reset(reset_obs)
-            self.ep_steps = 0
+            self.life_steps = 0
             obs_stack_out = reset_obs["pov_stack"]
             pov_out = reset_obs["pov"]
             if self.resize_wrapper is not None:

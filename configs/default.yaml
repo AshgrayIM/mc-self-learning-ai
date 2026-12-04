@@ -1,4 +1,4 @@
-# Default configuration (v2) for Self-Progressing Minecraft 64x64 AI
+# Continuous-World Self-Progressing Minecraft 64x64 AI Configuration (v2.1)
 run_name: mc_progress_v2
 env_id: MineRLProgress64-v0
 obs_size: 64
@@ -8,22 +8,28 @@ action_repeat: 4
 pitch_min: -35.0
 pitch_max: 45.0
 
+# Continuous world: 0 = never force-reset by step limit (only reset on death)
+max_life_steps: 0
+
 # Parallelism & GPU utilization (RTX 4080 Super + 64GB RAM)
 num_envs: 4
 worker_stagger_sec: 2.0
 use_amp: true
 
-# Training schedule
+# Step-based schedule (no episode reset needed)
 total_steps: 50000
-episode_steps: 250
 warmup_steps: 256
 updates_per_step: 2
-sleep_every_episodes: 4
+log_every_steps: 200
+sleep_every_steps: 1000
 sleep_steps: 48
-checkpoint_every_episodes: 4
-video_every: 4
-video_fps: 15
+checkpoint_every_steps: 1000
 seed: 42
+
+# First-time achievement highlight clip recording (for video editing)
+highlight_fps: 15
+highlight_pre_frames: 90
+highlight_post_frames: 75
 
 # Agent hyperparameters (IMPALA Residual CNN + Dueling Double DQN + ICM + Dual-Memory)
 feature_dim: 512

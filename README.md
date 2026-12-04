@@ -16,7 +16,7 @@
 | **내재적 동기 (ICM)** | `src/mc_ai/models/icm.py` | Inverse + Forward Dynamics 예측 오차 기반 시각 호기심 보상 + RMS 정규화 |
 | **정책 네트워크 (Dueling Double DQN)** | `src/mc_ai/models/q_network.py` | Value/Advantage 분리형 Dueling Q-Network + `bfloat16` AMP + 배치 추론/업데이트(`batch_size=256`) |
 | **기억 유지 (Dual-Memory + Sleep)** | `src/mc_ai/memory/replay_buffer.py`<br>`src/mc_ai/memory/consolidation.py` | 단기 링 버퍼 + 장기 Reservoir/Salience 버퍼(높은 호기심/발견 기억 우선 보존) 및 주기적 오프라인 수면 통합(Self-Distillation) |
-| **실시간 뷰어 (HUD + 웹)** | `src/mc_ai/live_viewer.py` | OpenCV 데스크톱 창 + 브라우저 MJPEG 스트림(`http://127.0.0.1:8080`) 실시간 모니터링 |
+| **실시간 뷰어 & 업적 하이라이트** | `src/mc_ai/live_viewer.py`<br>`src/mc_ai/highlight_recorder.py` | OpenCV 창 + 브라우저 MJPEG 스트림(`http://127.0.0.1:8080`) + **최초 업적 달성 시 직전~이후 하이라이트 `.mp4` 클립 자동 저장** |
 
 ---
 
@@ -98,12 +98,13 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 .\run_train_live.bat --run-name mc_progress_v2 --no-resume
 ```
 
+- **지속 월드(Continuous World)**: 짧은 에피소드 타이머로 월드를 초기화하지 않고, 살아있는 한 **하나의 월드에서 끊김 없이 계속 게임 진행**합니다. 수면 통합(`1,000스텝`마다)과 체크포인트 저장(`1,000스텝`마다)도 월드 리셋 없이 스텝 주기로 동작합니다.
 - **실시간 플레이 화면 보기 (`.\run_train_live.bat`)**:
-  - OpenCV 실시간 창(`Minecraft 64x64 Self-Learning AI (Live)`)이 자동으로 열려 **[원본 3D 화면 | AI 입력 64×64 화면 | 실시간 호기심 게이지·행동·이동거리·수면 단계 HUD]** 를 실시간으로 확인할 수 있습니다.
-  - 동시에 브라우저에서 `http://127.0.0.1:8080`으로도 실시간 중계를 볼 수 있습니다.
+  - 4개 마인크래프트 부팅 완료(~45초) 직후 OpenCV 실시간 창과 브라우저 중계(`http://127.0.0.1:8080`)가 열립니다.
   - 뷰어 창에서 `Q`를 누르거나 창을 닫아도 학습은 중단되지 않고 계속 진행됩니다.
-- **중단 및 저장**: 실행 중 `Ctrl + C`를 누르면 현재 가중치와 옵티마이저·스텝 카운터를 `checkpoints/<run_name>/latest.pt`에 안전하게 저장한 뒤 마인크래프트를 정상 종료합니다.
-- **플레이 영상 확인**: `videos/<run_name>/ep_XXXX_step_YYYYYYY.mp4`에 **[왼쪽: 원본 256×256 화면 | 오른쪽: AI 입력 64×64 화면]** 비교 영상이 자동 저장됩니다.
+- **첫 업적 자동 하이라이트 클립 (영상 편집용)**:
+  - 평소엔 직전 ~6초 프레임을 메모리 링 버퍼에 유지하다가, **처음으로 새 블록 채굴·아이템 획득·제작·처치 등 첫 업적을 달성할 때만** 직전~달성 배너~이후 구간을 `videos/<run_name>/achievements/step_XXXXXXX_<업적명>.mp4`로 자동 저장합니다.
+- **중단 및 자동 재개**: 실행 중 `Ctrl + C`를 누르면 가중치·옵티마이저·스텝·달성 업적 목록을 `checkpoints/<run_name>/latest.pt`에 안전하게 저장합니다.
 
 ---
 

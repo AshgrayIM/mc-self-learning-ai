@@ -111,6 +111,8 @@ class SelfLearningAgent:
         self.total_steps = 0
         self.total_episodes = 0
         self.sleep_cycles = 0
+        self.unlocked_achievements: set[str] = set()
+        self.recorded_highlights: set[str] = set()
 
     def _autocast(self):
         if self.config.use_amp and self.device.type == "cuda":
@@ -333,6 +335,8 @@ class SelfLearningAgent:
             "total_steps": self.total_steps,
             "total_episodes": self.total_episodes,
             "sleep_cycles": self.sleep_cycles,
+            "unlocked_achievements": sorted(self.unlocked_achievements),
+            "recorded_highlights": sorted(self.recorded_highlights),
         }
         tmp_path = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp_path)
@@ -359,3 +363,5 @@ class SelfLearningAgent:
         self.total_steps = int(payload.get("total_steps", 0))
         self.total_episodes = int(payload.get("total_episodes", 0))
         self.sleep_cycles = int(payload.get("sleep_cycles", 0))
+        self.unlocked_achievements = set(payload.get("unlocked_achievements", []))
+        self.recorded_highlights = set(payload.get("recorded_highlights", []))

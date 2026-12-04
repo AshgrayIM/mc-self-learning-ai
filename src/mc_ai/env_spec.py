@@ -29,7 +29,7 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
         self,
         name: str = PROGRESS_ENV_ID,
         resolution: Tuple[int, int] = (256, 256),
-        max_episode_steps: int = 2000,
+        max_episode_steps: Optional[int] = None,
         allow_passage_of_time: bool = False,
         allow_spawning: bool = False,
         enable_progression_stats: bool = True,
@@ -159,7 +159,7 @@ class FrameStackWrapper(gym.Wrapper):
 def register_exploration_env(
     env_id: str = PROGRESS_ENV_ID,
     render_resolution: Tuple[int, int] = (256, 256),
-    max_episode_steps: int = 2000,
+    max_episode_steps: Optional[int] = None,
     enable_progression_stats: Optional[bool] = None,
 ) -> str:
     """Register the exploration/progression environment with Gym if not already registered."""
@@ -180,7 +180,7 @@ def make_exploration_env(
     env_id: str = PROGRESS_ENV_ID,
     obs_size: int = 64,
     render_resolution: Tuple[int, int] = (256, 256),
-    max_episode_steps: int = 2000,
+    max_episode_steps: Optional[int] = None,
     frame_stack: int = 1,
 ) -> gym.Env:
     """Create a MineRL environment wrapped to output exact 64x64 RGB frames (and optional frame stack)."""

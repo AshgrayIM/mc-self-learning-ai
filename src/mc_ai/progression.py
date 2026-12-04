@@ -177,4 +177,5 @@ class ProgressionRewardTracker:
             "unique_discoveries": float(len(self.discovered_items)),
             "max_displacement": float(self.max_displacement),
             "new_events": len(newly_discovered),
+            "newly_discovered": newly_discovered,
         }

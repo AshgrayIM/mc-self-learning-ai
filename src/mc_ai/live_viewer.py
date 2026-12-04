@@ -68,8 +68,8 @@ def compose_hud_frame(
         )
 
     hud = np.full((112, 512, 3), 22, dtype=np.uint8)
-    line1 = f"Ep {episode:04d} | Step {step}/{total_steps} | Env x{num_envs} | Act: {action_name:<12s}"
-    line2 = f"Mined: {blocks_mined:3d} | Picked: {items_picked:3d} | Disc: {unique_discoveries:2d} | Disp: {displacement:5.1f}m | Pitch: {pitch:+4.0f}"
+    line1 = f"Life #{episode:<3d} | Step {step}/{total_steps} | Env x{num_envs} | Act: {action_name:<12s}"
+    line2 = f"Mined: {blocks_mined:3d} | Picked: {items_picked:3d} | Achv: {unique_discoveries:2d} | Disp: {displacement:5.1f}m | Pitch: {pitch:+4.0f}"
     line3 = f"Curiosity: {curiosity_raw:.4f} (norm {curiosity_norm:.2f}) | Eps: {epsilon:.2f} | Sleep#{sleep_cycles}"
     cv2.putText(hud, line1, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 235, 235), 1, cv2.LINE_AA)
     cv2.putText(hud, line2, (10, 41), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (160, 245, 175), 1, cv2.LINE_AA)
