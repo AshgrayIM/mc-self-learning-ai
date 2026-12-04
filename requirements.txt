@@ -1,0 +1,19 @@
+# Reproducible Python dependencies for mc-ai (Python 3.9 + OpenJDK 8 + CUDA 12.4)
+# Note: On Windows, install via Conda environment.yml and ensure Git Bash is in PATH
+# before installing minerl from GitHub.
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+numpy==1.23.5
+torch==2.5.1+cu124
+torchvision==0.20.1+cu124
+gym==0.19.0
+opencv-python==4.9.0.80
+imageio>=2.31,<3
+imageio-ffmpeg>=0.4.9
+tensorboard>=2.14,<2.19
+pyyaml>=6.0
+tqdm>=4.65
+psutil>=5.9
+lxml>=4.9
+pillow>=10.0
+minerl @ git+https://github.com/minerllabs/minerl.git@cdeae668c2f334e3c9117adf651b5a94436b45f8
