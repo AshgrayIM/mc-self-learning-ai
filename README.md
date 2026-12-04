@@ -114,7 +114,24 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 
 ---
 
-## 4. TensorBoard 실시간 모니터링
+## 4. 체크포인트 관전 / 쇼케이스 모드 (1배속 FHD)
+
+학습된 체크포인트(`latest.pt` 또는 특정 시점 `step_XXXXXXX.pt`)를 불러와 **학습 없이 AI가 1배속 실시간으로 플레이하는 모습**을 구경하거나 OBS / MP4로 녹화할 수 있습니다.
+
+```powershell
+# 최신 체크포인트(checkpoints/mc_progress_v2/latest.pt)로 1배속 FHD 관전
+.\run_watch.bat
+
+# 특정 시점 체크포인트로 Before & After 비교 관전
+.\run_watch.bat --checkpoint checkpoints\mc_progress_v2\step_0010000.pt
+
+# 관전하면서 1080p 60fps MP4로 직접 저장
+.\run_watch.bat --record videos\showcase_10k.mp4
+```
+
+---
+
+## 5. TensorBoard 실시간 모니터링
 
 새 터미널에서 아래 명령어를 실행한 뒤 브라우저에서 `http://localhost:6006`으로 접속하세요.
 
