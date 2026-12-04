@@ -1,8 +1,9 @@
-"""Lightweight Minecraft 1.16.5 exploration environment with 256x256 GLFW-safe rendering and 64x64 RGB output."""
+"""Minecraft 1.16.5 exploration & progression environment with 256x256 GLFW-safe rendering, 64x64 RGB, and 4-frame stack."""
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from collections import deque
+from typing import List, Optional, Tuple
 
 import cv2
 import gym
@@ -13,26 +14,30 @@ from minerl.herobraine.hero.handler import Handler
 from minerl.herobraine.hero.handlers.translation import TranslationHandler
 
 DEFAULT_ENV_ID = "MineRLExplore64-v0"
+PROGRESS_ENV_ID = "MineRLProgress64-v0"
 
 
 class Exploration64EnvSpec(HumanControlEnvSpec):
-    """Lightweight survival/exploration spec compatible with MineRL 1.0.2 (MC 1.16.5).
+    """Minecraft 1.16.5 spec compatible with MineRL 1.0.2.
 
-    Windows GLFW enforces a minimum window width (~136px), so we render at 256x256
-    and downsample cleanly to 64x64 in ResizePOVWrapper without aspect-ratio distortion.
+    Renders at 256x256 (avoiding Windows GLFW minimum window width freeze) and outputs
+    64x64x3 RGB frames via ResizePOVWrapper. When `enable_progression_stats=True`,
+    exposes mine_block/pickup/craft_item/use_item/kill_entity stats for intrinsic discovery rewards.
     """
 
     def __init__(
         self,
-        name: str = DEFAULT_ENV_ID,
+        name: str = PROGRESS_ENV_ID,
         resolution: Tuple[int, int] = (256, 256),
-        max_episode_steps: int = 1000,
+        max_episode_steps: int = 2000,
         allow_passage_of_time: bool = False,
         allow_spawning: bool = False,
+        enable_progression_stats: bool = True,
         **kwargs,
     ):
         self.allow_passage_of_time = allow_passage_of_time
         self.allow_spawning = allow_spawning
+        self.enable_progression_stats = enable_progression_stats
         super().__init__(
             name=name,
             resolution=resolution,
@@ -41,11 +46,22 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
         )
 
     def create_observables(self) -> List[TranslationHandler]:
-        return [
+        obs: List[TranslationHandler] = [
             handlers.POVObservation(self.resolution),
             handlers.ObservationFromLifeStats(),
             handlers.ObservationFromCurrentLocation(),
         ]
+        if self.enable_progression_stats:
+            obs.extend(
+                [
+                    handlers.ObserveFromFullStats("mine_block"),
+                    handlers.ObserveFromFullStats("pickup"),
+                    handlers.ObserveFromFullStats("craft_item"),
+                    handlers.ObserveFromFullStats("use_item"),
+                    handlers.ObserveFromFullStats("kill_entity"),
+                ]
+            )
+        return obs
 
     def create_rewardables(self) -> List[Handler]:
         return []
@@ -78,16 +94,16 @@ class Exploration64EnvSpec(HumanControlEnvSpec):
         return False
 
     def get_docstring(self) -> str:
-        return "Lightweight Minecraft 1.16.5 exploration environment (256x256 render -> 64x64 RGB obs)."
+        return "Minecraft 1.16.5 exploration & self-progression environment (256x256 render -> 64x64 RGB obs)."
 
 
 class ResizePOVWrapper(gym.Wrapper):
-    """Resize obs['pov'] to (obs_size, obs_size, 3) uint8 while preserving raw_pov for optional visualization."""
+    """Resize obs['pov'] to (obs_size, obs_size, 3) uint8 while caching last_raw_pov for visualization."""
 
     def __init__(self, env: gym.Env, obs_size: int = 64):
         super().__init__(env)
         self.obs_size = int(obs_size)
-        self.last_raw_pov: np.ndarray | None = None
+        self.last_raw_pov: Optional[np.ndarray] = None
         if isinstance(env.observation_space, gym.spaces.Dict):
             spaces = dict(env.observation_space.spaces)
             spaces["pov"] = gym.spaces.Box(
@@ -113,34 +129,69 @@ class ResizePOVWrapper(gym.Wrapper):
         return self._transform_obs(obs), reward, done, info
 
 
+class FrameStackWrapper(gym.Wrapper):
+    """Appends obs['pov_stack'] with shape (stack_size, H, W, 3) uint8 for motion & mining-crack perception."""
+
+    def __init__(self, env: gym.Env, stack_size: int = 4):
+        super().__init__(env)
+        self.stack_size = max(1, int(stack_size))
+        self._frames: deque[np.ndarray] = deque(maxlen=self.stack_size)
+
+    def _with_stack(self, obs: dict) -> dict:
+        out = dict(obs)
+        out["pov_stack"] = np.stack(list(self._frames), axis=0)
+        return out
+
+    def reset(self, **kwargs):
+        obs = self.env.reset(**kwargs)
+        pov = obs["pov"]
+        self._frames.clear()
+        for _ in range(self.stack_size):
+            self._frames.append(pov.copy())
+        return self._with_stack(obs)
+
+    def step(self, action):
+        obs, reward, done, info = self.env.step(action)
+        self._frames.append(obs["pov"].copy())
+        return self._with_stack(obs), reward, done, info
+
+
 def register_exploration_env(
-    env_id: str = DEFAULT_ENV_ID,
+    env_id: str = PROGRESS_ENV_ID,
     render_resolution: Tuple[int, int] = (256, 256),
-    max_episode_steps: int = 1000,
+    max_episode_steps: int = 2000,
+    enable_progression_stats: Optional[bool] = None,
 ) -> str:
-    """Register the exploration environment with Gym if not already registered."""
+    """Register the exploration/progression environment with Gym if not already registered."""
+    if enable_progression_stats is None:
+        enable_progression_stats = env_id != DEFAULT_ENV_ID
     if env_id not in gym.envs.registry.env_specs:
         spec = Exploration64EnvSpec(
             name=env_id,
             resolution=render_resolution,
             max_episode_steps=max_episode_steps,
+            enable_progression_stats=enable_progression_stats,
         )
         spec.register()
     return env_id
 
 
 def make_exploration_env(
-    env_id: str = DEFAULT_ENV_ID,
+    env_id: str = PROGRESS_ENV_ID,
     obs_size: int = 64,
     render_resolution: Tuple[int, int] = (256, 256),
-    max_episode_steps: int = 1000,
+    max_episode_steps: int = 2000,
+    frame_stack: int = 1,
 ) -> gym.Env:
-    """Create a MineRL environment wrapped to output exact (obs_size, obs_size, 3) RGB frames."""
-    if env_id == DEFAULT_ENV_ID:
+    """Create a MineRL environment wrapped to output exact 64x64 RGB frames (and optional frame stack)."""
+    if env_id in (DEFAULT_ENV_ID, PROGRESS_ENV_ID):
         register_exploration_env(
             env_id=env_id,
             render_resolution=render_resolution,
             max_episode_steps=max_episode_steps,
         )
-    env = gym.make(env_id)
-    return ResizePOVWrapper(env, obs_size=obs_size)
+    env: gym.Env = gym.make(env_id)
+    env = ResizePOVWrapper(env, obs_size=obs_size)
+    if frame_stack > 1:
+        env = FrameStackWrapper(env, stack_size=frame_stack)
+    return env

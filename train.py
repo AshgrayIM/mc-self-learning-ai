@@ -1,16 +1,17 @@
-"""Single-command training & auto-resume runner for Minecraft 64x64 Self-Learning AI.
+"""Single-command training & auto-resume runner (v2) for Self-Progressing Minecraft 64x64 AI.
 
 Features:
-- Visual CNN + ICM curiosity + Dueling Double DQN + Dual-Memory Replay + Sleep Consolidation
+- 4-frame stacked IMPALA Residual CNN + Dueling Double DQN + ICM + Dual-Memory Sleep Consolidation
+- Parallel Minecraft instances (`--num-envs N`) with `MINERL_TMP_INSTANCES=1` + RTX bfloat16 AMP
+- Soft pitch guard + sustained mining actions + hierarchical discovery/progression intrinsic rewards
 - Automatic checkpoint save/resume (`checkpoints/<run_name>/latest.pt`)
-- TensorBoard logging (`runs/<run_name>`) for curiosity reward, losses, sleep metrics, and survival steps
-- Periodic MP4 gameplay recording (`videos/<run_name>/ep_XXXX.mp4`) every N episodes
+- TensorBoard logging (`runs/<run_name>`) + periodic MP4 recordings (`videos/<run_name>`)
+- Optional live OpenCV HUD viewer (`--live-view`) & browser MJPEG stream (`--live-port 8080`)
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 import time
 from pathlib import Path
@@ -27,11 +28,9 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-import minerl  # noqa: E402, F401
-from mc_ai.action_space import DiscreteExplorationWrapper  # noqa: E402
 from mc_ai.agent import AgentConfig, SelfLearningAgent  # noqa: E402
-from mc_ai.env_spec import make_exploration_env  # noqa: E402
 from mc_ai.live_viewer import LiveMonitorViewer, compose_hud_frame  # noqa: E402
+from mc_ai.vec_env import make_vec_env  # noqa: E402
 
 
 def load_yaml_config(path: Path) -> Dict[str, Any]:
@@ -39,14 +38,6 @@ def load_yaml_config(path: Path) -> Dict[str, Any]:
         return {}
     with path.open("r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
-
-
-def make_comparison_frame(pov_64: np.ndarray, raw_pov: Optional[np.ndarray]) -> np.ndarray:
-    """Create a 512x256 side-by-side frame: [256x256 Raw View | 64x64 AI View (4x nearest)]."""
-    ai_view = np.repeat(np.repeat(pov_64, 4, axis=0), 4, axis=1)
-    if raw_pov is not None and raw_pov.shape == ai_view.shape:
-        return np.concatenate([raw_pov, ai_view], axis=1)
-    return ai_view
 
 
 def save_episode_video(frames: List[np.ndarray], output_path: Path, fps: int) -> None:
@@ -58,30 +49,23 @@ def save_episode_video(frames: List[np.ndarray], output_path: Path, fps: int) ->
             writer.append_data(frame)
 
 
-def extract_xz(obs: dict) -> Optional[tuple[float, float]]:
-    loc = obs.get("location_stats")
-    if not isinstance(loc, dict):
-        return None
-    if "xpos" in loc and "zpos" in loc:
-        return float(loc["xpos"]), float(loc["zpos"])
-    return None
-
-
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train / Resume Minecraft 64x64 Self-Learning AI")
+    parser = argparse.ArgumentParser(description="Train / Resume Minecraft 64x64 Self-Progressing AI (v2)")
     parser.add_argument("--config", default="configs/default.yaml", help="Path to YAML config")
     parser.add_argument("--run-name", default=None, help="Experiment name (used for runs/, checkpoints/, videos/)")
+    parser.add_argument("--num-envs", type=int, default=None, help="Number of parallel Minecraft environments")
     parser.add_argument("--total-steps", type=int, default=None, help="Total agent decision steps target")
     parser.add_argument("--episode-steps", type=int, default=None, help="Max agent decision steps per episode")
-    parser.add_argument("--action-repeat", type=int, default=None, help="Minecraft ticks per agent decision")
+    parser.add_argument("--action-repeat", type=int, default=None, help="Base Minecraft ticks per decision")
+    parser.add_argument("--updates-per-step", type=int, default=None, help="GPU gradient updates per vec step")
     parser.add_argument("--sleep-every-episodes", type=int, default=None, help="Run sleep consolidation every N episodes")
     parser.add_argument("--sleep-steps", type=int, default=None, help="Offline gradient steps per sleep phase")
-    parser.add_argument("--video-every", type=int, default=None, help="Save MP4 gameplay video every N episodes")
+    parser.add_argument("--video-every", type=int, default=None, help="Save worker-0 MP4 video every N episodes")
     parser.add_argument("--checkpoint-every-episodes", type=int, default=None, help="Save checkpoint every N episodes")
     parser.add_argument("--batch-size", type=int, default=None, help="Mini-batch size")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
     parser.add_argument("--live-view", action="store_true", help="Open real-time OpenCV gameplay & HUD viewer window")
-    parser.add_argument("--live-port", type=int, default=0, help="Optional localhost port for browser MJPEG live stream (e.g. 8080)")
+    parser.add_argument("--live-port", type=int, default=0, help="Optional localhost port for browser MJPEG stream (e.g. 8080)")
     parser.add_argument("--no-resume", action="store_true", help="Start fresh instead of resuming latest.pt")
     return parser.parse_args()
 
@@ -90,9 +74,11 @@ def merge_config(args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_yaml_config(Path(args.config))
     overrides = {
         "run_name": args.run_name,
+        "num_envs": args.num_envs,
         "total_steps": args.total_steps,
         "episode_steps": args.episode_steps,
         "action_repeat": args.action_repeat,
+        "updates_per_step": args.updates_per_step,
         "sleep_every_episodes": args.sleep_every_episodes,
         "sleep_steps": args.sleep_steps,
         "video_every": args.video_every,
@@ -111,20 +97,17 @@ def merge_config(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def train(cfg: Dict[str, Any], resume: bool = True) -> None:
-    run_name = str(cfg.get("run_name", "mc_curiosity_v1"))
-    total_steps_target = int(cfg.get("total_steps", 20_000))
-    episode_steps = int(cfg.get("episode_steps", 250))
-    action_repeat = int(cfg.get("action_repeat", 4))
-    warmup_steps = int(cfg.get("warmup_steps", 64))
-    update_every = int(cfg.get("update_every", 1))
-    sleep_every_episodes = int(cfg.get("sleep_every_episodes", 1))
-    sleep_steps = int(cfg.get("sleep_steps", 32))
-    checkpoint_every_episodes = int(cfg.get("checkpoint_every_episodes", 2))
-    video_every = int(cfg.get("video_every", 2))
+    run_name = str(cfg.get("run_name", "mc_progress_v2"))
+    num_envs = max(1, int(cfg.get("num_envs", 4)))
+    total_steps_target = int(cfg.get("total_steps", 50_000))
+    warmup_steps = int(cfg.get("warmup_steps", 256))
+    sleep_every_episodes = int(cfg.get("sleep_every_episodes", 4))
+    sleep_steps = int(cfg.get("sleep_steps", 48))
+    checkpoint_every_episodes = int(cfg.get("checkpoint_every_episodes", 4))
+    video_every = int(cfg.get("video_every", 4))
     video_fps = int(cfg.get("video_fps", 15))
-    obs_size = int(cfg.get("obs_size", 64))
-    render_size = int(cfg.get("render_size", 256))
-    env_id = str(cfg.get("env_id", "MineRLExplore64-v0"))
+    live_view = bool(cfg.get("live_view", False))
+    live_port = int(cfg.get("live_port", 0))
 
     ckpt_dir = PROJECT_ROOT / "checkpoints" / run_name
     latest_ckpt = ckpt_dir / "latest.pt"
@@ -132,42 +115,41 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
     video_dir = PROJECT_ROOT / "videos" / run_name
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== Starting Self-Learning AI Training: {run_name} ===")
+    print(f"=== Starting Self-Progressing AI Training (v2): {run_name} ===")
     print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+    print(f"Parallel Envs:   {num_envs} | Frame Stack: {cfg.get('frame_stack', 4)} | Batch: {cfg.get('batch_size', 256)} | AMP: {cfg.get('use_amp', True)}")
     print(f"TensorBoard dir: {tb_dir}")
     print(f"Checkpoint dir:  {ckpt_dir}")
     print(f"Video dir:       {video_dir}")
 
-    base_env = make_exploration_env(
-        env_id=env_id,
-        obs_size=obs_size,
-        render_resolution=(render_size, render_size),
-        max_episode_steps=episode_steps * action_repeat + 20,
-    )
-    env = DiscreteExplorationWrapper(base_env, action_repeat=action_repeat)
+    vec_env = make_vec_env(cfg, num_envs=num_envs, capture_worker0_raw=(live_view or live_port > 0 or video_every > 0))
 
     agent_cfg = AgentConfig(
-        num_actions=env.action_space.n,
-        feature_dim=int(cfg.get("feature_dim", 256)),
-        hidden_dim=int(cfg.get("hidden_dim", 256)),
+        num_actions=vec_env.action_space.n,
+        frame_stack=int(cfg.get("frame_stack", 4)),
+        feature_dim=int(cfg.get("feature_dim", 512)),
+        hidden_dim=int(cfg.get("hidden_dim", 512)),
         gamma=float(cfg.get("gamma", 0.99)),
         q_lr=float(cfg.get("q_lr", 3e-4)),
         icm_lr=float(cfg.get("icm_lr", 3e-4)),
         icm_beta=float(cfg.get("icm_beta", 0.2)),
         intrinsic_reward_scale=float(cfg.get("intrinsic_reward_scale", 1.0)),
+        progression_reward_weight=float(cfg.get("progression_reward_weight", 1.0)),
         extrinsic_reward_weight=float(cfg.get("extrinsic_reward_weight", 0.0)),
-        batch_size=int(cfg.get("batch_size", 64)),
-        short_term_capacity=int(cfg.get("short_term_capacity", 20_000)),
-        long_term_capacity=int(cfg.get("long_term_capacity", 20_000)),
+        batch_size=int(cfg.get("batch_size", 256)),
+        updates_per_step=int(cfg.get("updates_per_step", 2)),
+        short_term_capacity=int(cfg.get("short_term_capacity", 30_000)),
+        long_term_capacity=int(cfg.get("long_term_capacity", 30_000)),
         long_term_ratio=float(cfg.get("long_term_ratio", 0.35)),
         sleep_long_term_ratio=float(cfg.get("sleep_long_term_ratio", 0.5)),
         sleep_distill_coef=float(cfg.get("sleep_distill_coef", 0.25)),
         sleep_steps=sleep_steps,
         target_tau=float(cfg.get("target_tau", 0.01)),
-        eps_start=float(cfg.get("eps_start", 0.9)),
-        eps_end=float(cfg.get("eps_end", 0.1)),
-        eps_decay_steps=int(cfg.get("eps_decay_steps", 10_000)),
+        eps_start=float(cfg.get("eps_start", 0.85)),
+        eps_end=float(cfg.get("eps_end", 0.08)),
+        eps_decay_steps=int(cfg.get("eps_decay_steps", 15_000)),
         max_grad_norm=float(cfg.get("max_grad_norm", 5.0)),
+        use_amp=bool(cfg.get("use_amp", True)),
         seed=int(cfg.get("seed", 42)),
     )
     agent = SelfLearningAgent(agent_cfg, device=device)
@@ -179,217 +161,253 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
             f"total_steps={agent.total_steps}, total_episodes={agent.total_episodes}, sleep_cycles={agent.sleep_cycles}"
         )
     else:
-        print("[INIT] Starting fresh training run.")
+        print("[INIT] Starting fresh v2 training run.")
 
     if agent.total_steps >= total_steps_target:
         print(
             f"Target total_steps ({total_steps_target}) already reached "
             f"(current={agent.total_steps}). Increase --total-steps to continue."
         )
-        env.close()
+        vec_env.close()
         return
 
     writer = SummaryWriter(log_dir=str(tb_dir))
-    live_view = bool(cfg.get("live_view", False))
-    live_port = int(cfg.get("live_port", 0))
     viewer: Optional[LiveMonitorViewer] = None
     if live_view or live_port > 0:
         viewer = LiveMonitorViewer(enable_window=live_view, web_port=live_port)
 
+    t_reset = time.time()
+    print(f"Launching {num_envs} Minecraft instance(s)...", flush=True)
+    obs_stacks, povs, w0_raw = vec_env.reset()
+    print(f"All {num_envs} Minecraft instance(s) ready in {time.time() - t_reset:.1f}s!", flush=True)
+
+    # Track per-worker episode stats for logging
+    w_cur_raw = [0.0] * num_envs
+    w_cur_norm = [0.0] * num_envs
+    w_prog_r = [0.0] * num_envs
+    w_steps = [0] * num_envs
+    w0_frames: List[np.ndarray] = []
+    w0_ep_count = 0
+    w0_recording = video_every > 0
+
+    last_td_loss = 0.0
+    last_icm_loss = 0.0
+    last_w0_cur_raw = 0.0
+    last_w0_cur_norm = 0.0
+    last_w0_info: Dict[str, Any] = {}
+
     session_start = time.time()
     session_steps = 0
+    last_log_time = session_start
+    last_log_steps = 0
+    last_sleep_ep = agent.total_episodes
+    last_ckpt_ep = agent.total_episodes
 
     try:
         while agent.total_steps < total_steps_target:
-            ep_idx = agent.total_episodes + 1
-            record_video = video_every > 0 and (ep_idx % video_every == 0 or ep_idx == 1)
-            frames: List[np.ndarray] = []
+            actions = agent.select_actions_batch(obs_stacks)
 
-            t_reset = time.time()
-            obs = env.reset()
-            reset_sec = time.time() - t_reset
-            pov = obs["pov"]
-            start_xz = extract_xz(obs)
-            max_disp = 0.0
-            last_raw_cur = 0.0
-            last_norm_cur = 0.0
-
-            if record_video:
-                frames.append(make_comparison_frame(pov, getattr(base_env, "last_raw_pov", None)))
-            if viewer is not None and viewer.active:
-                viewer.show_rgb(
-                    compose_hud_frame(
-                        pov_64=pov,
-                        raw_pov=getattr(base_env, "last_raw_pov", None),
-                        episode=ep_idx,
-                        step=agent.total_steps,
-                        total_steps=total_steps_target,
-                        action_name="reset",
-                        curiosity_raw=0.0,
-                        curiosity_norm=0.0,
-                        displacement=0.0,
-                        epsilon=agent.epsilon,
-                        sleep_cycles=agent.sleep_cycles,
-                    )
-                )
-
-            ep_steps = 0
-            ep_raw_curiosity = 0.0
-            ep_norm_curiosity = 0.0
-            ep_td_losses: List[float] = []
-            ep_icm_losses: List[float] = []
-            ep_start = time.time()
-
-            while ep_steps < episode_steps and agent.total_steps < total_steps_target:
-                action = agent.select_action(pov)
-
+            on_tick_cb = None
+            if num_envs == 1 and viewer is not None and viewer.active:
                 def _on_tick(tick_obs: dict, act_name: str) -> None:
-                    if viewer is not None and viewer.active:
-                        viewer.show_rgb(
-                            compose_hud_frame(
-                                pov_64=tick_obs["pov"],
-                                raw_pov=getattr(base_env, "last_raw_pov", None),
-                                episode=ep_idx,
-                                step=agent.total_steps,
-                                total_steps=total_steps_target,
-                                action_name=act_name,
-                                curiosity_raw=last_raw_cur,
-                                curiosity_norm=last_norm_cur,
-                                displacement=max_disp,
-                                epsilon=agent.epsilon,
-                                sleep_cycles=agent.sleep_cycles,
-                            )
-                        )
-
-                next_obs, ext_reward, done, info = env.step(
-                    action,
-                    on_tick=_on_tick if (viewer is not None and viewer.active) else None,
-                )
-                next_pov = next_obs["pov"]
-
-                cur_xz = extract_xz(next_obs)
-                if start_xz is not None and cur_xz is not None:
-                    disp = math.hypot(cur_xz[0] - start_xz[0], cur_xz[1] - start_xz[1])
-                    if disp > max_disp:
-                        max_disp = disp
-
-                obs_m = agent.observe(pov, action, ext_reward, next_pov, done)
-                last_raw_cur = obs_m["raw_intrinsic_reward"]
-                last_norm_cur = obs_m["norm_intrinsic_reward"]
-                ep_raw_curiosity += last_raw_cur
-                ep_norm_curiosity += last_norm_cur
-                ep_steps += 1
-                session_steps += 1
-
-                if record_video:
-                    frames.append(make_comparison_frame(next_pov, getattr(base_env, "last_raw_pov", None)))
-
-                if viewer is not None and viewer.active:
+                    raw = vec_env.resize_wrapper.last_raw_pov if vec_env.resize_wrapper is not None else None
                     viewer.show_rgb(
                         compose_hud_frame(
-                            pov_64=next_pov,
-                            raw_pov=getattr(base_env, "last_raw_pov", None),
-                            episode=ep_idx,
+                            pov_64=tick_obs["pov"],
+                            raw_pov=raw,
+                            episode=agent.total_episodes + 1,
                             step=agent.total_steps,
                             total_steps=total_steps_target,
-                            action_name=str(info.get("action_name", "-")),
-                            curiosity_raw=last_raw_cur,
-                            curiosity_norm=last_norm_cur,
-                            displacement=max_disp,
+                            action_name=act_name,
+                            curiosity_raw=last_w0_cur_raw,
+                            curiosity_norm=last_w0_cur_norm,
+                            displacement=float(last_w0_info.get("max_displacement", 0.0)),
                             epsilon=agent.epsilon,
                             sleep_cycles=agent.sleep_cycles,
+                            blocks_mined=int(last_w0_info.get("blocks_mined", 0)),
+                            items_picked=int(last_w0_info.get("items_picked", 0)),
+                            unique_discoveries=int(last_w0_info.get("unique_discoveries", 0)),
+                            num_envs=num_envs,
+                            pitch=float(tick_obs.get("location_stats", {}).get("pitch", 0.0)),
                         )
                     )
+                on_tick_cb = _on_tick
 
-                step_num = agent.total_steps
-                writer.add_scalar("curiosity/raw_step", obs_m["raw_intrinsic_reward"], step_num)
-                writer.add_scalar("curiosity/norm_step", obs_m["norm_intrinsic_reward"], step_num)
+            step_res = vec_env.step(actions, on_tick=on_tick_cb)
 
-                if len(agent.replay_buffer) >= warmup_steps and (step_num % update_every == 0):
-                    wake_m = agent.wake_update()
-                    if wake_m is not None:
-                        ep_td_losses.append(wake_m["td_loss"])
-                        ep_icm_losses.append(wake_m["icm_loss"])
-                        writer.add_scalar("loss/td_loss", wake_m["td_loss"], step_num)
-                        writer.add_scalar("loss/icm_total", wake_m["icm_loss"], step_num)
-                        writer.add_scalar("loss/icm_inverse", wake_m["icm_inverse_loss"], step_num)
-                        writer.add_scalar("loss/icm_forward", wake_m["icm_forward_loss"], step_num)
-                        writer.add_scalar("q/mean_q", wake_m["mean_q"], step_num)
-
-                pov = next_pov
-                if done:
-                    break
-
-            agent.total_episodes += 1
-            ep_elapsed = max(time.time() - ep_start, 1e-6)
-            ep_sps = ep_steps / ep_elapsed
-            mean_raw_cur = ep_raw_curiosity / max(ep_steps, 1)
-            mean_norm_cur = ep_norm_curiosity / max(ep_steps, 1)
-            mean_td = float(np.mean(ep_td_losses)) if ep_td_losses else 0.0
-            mean_icm = float(np.mean(ep_icm_losses)) if ep_icm_losses else 0.0
-
-            writer.add_scalar("episode/survival_steps", ep_steps, agent.total_episodes)
-            writer.add_scalar("episode/mean_curiosity_raw", mean_raw_cur, agent.total_episodes)
-            writer.add_scalar("episode/mean_curiosity_norm", mean_norm_cur, agent.total_episodes)
-            writer.add_scalar("episode/total_curiosity_norm", ep_norm_curiosity, agent.total_episodes)
-            writer.add_scalar("episode/max_displacement", max_disp, agent.total_episodes)
-            writer.add_scalar("episode/epsilon", agent.epsilon, agent.total_episodes)
-            writer.add_scalar("perf/decision_steps_per_sec", ep_sps, agent.total_episodes)
-
-            mem_stats = agent.replay_buffer.stats()
-            writer.add_scalar("memory/short_term_size", mem_stats["short_term_size"], agent.total_steps)
-            writer.add_scalar("memory/long_term_size", mem_stats["long_term_size"], agent.total_steps)
-
-            # Periodic offline sleep / consolidation phase
-            sleep_str = ""
-            if sleep_every_episodes > 0 and (agent.total_episodes % sleep_every_episodes == 0):
-                if viewer is not None and viewer.active:
-                    viewer.show_rgb(
-                        compose_hud_frame(
-                            pov_64=pov,
-                            raw_pov=getattr(base_env, "last_raw_pov", None),
-                            episode=agent.total_episodes,
-                            step=agent.total_steps,
-                            total_steps=total_steps_target,
-                            action_name="SLEEP",
-                            curiosity_raw=last_raw_cur,
-                            curiosity_norm=last_norm_cur,
-                            displacement=max_disp,
-                            epsilon=agent.epsilon,
-                            sleep_cycles=agent.sleep_cycles,
-                            status_banner="SLEEP PHASE: CONSOLIDATING MEMORY...",
-                        )
-                    )
-                sleep_m = agent.sleep_consolidate(num_steps=sleep_steps)
-                if sleep_m["sleep_steps"] > 0:
-                    writer.add_scalar("sleep/td_loss", sleep_m["sleep_td_loss"], agent.sleep_cycles)
-                    writer.add_scalar("sleep/distill_loss", sleep_m["sleep_distill_loss"], agent.sleep_cycles)
-                    writer.add_scalar("sleep/icm_loss", sleep_m["sleep_icm_loss"], agent.sleep_cycles)
-                    sleep_str = (
-                        f" | sleep#{agent.sleep_cycles}(td={sleep_m['sleep_td_loss']:.3f}, "
-                        f"distill={sleep_m['sleep_distill_loss']:.4f}, icm={sleep_m['sleep_icm_loss']:.3f})"
-                    )
-
-            video_str = ""
-            if record_video and frames:
-                video_path = video_dir / f"ep_{agent.total_episodes:04d}_step_{agent.total_steps:07d}.mp4"
-                save_episode_video(frames, video_path, fps=video_fps)
-                video_str = f" | video={video_path.name}"
-
-            if checkpoint_every_episodes > 0 and (agent.total_episodes % checkpoint_every_episodes == 0):
-                agent.save_checkpoint(latest_ckpt)
-                snap_ckpt = ckpt_dir / f"ep_{agent.total_episodes:04d}_step_{agent.total_steps:07d}.pt"
-                agent.save_checkpoint(snap_ckpt)
-
-            print(
-                f"[Ep {agent.total_episodes:04d} | Step {agent.total_steps}/{total_steps_target}] "
-                f"surv={ep_steps} (reset {reset_sec:.1f}s, {ep_sps:.1f} dec/s) | "
-                f"cur={mean_raw_cur:.4f} (norm {mean_norm_cur:.3f}) | "
-                f"disp={max_disp:.1f}m | eps={agent.epsilon:.2f} | "
-                f"td={mean_td:.3f} icm={mean_icm:.3f}"
-                f"{sleep_str}{video_str}",
-                flush=True,
+            # Use terminal_obs_stack for transitions where an episode ended and auto-reset
+            next_obs_for_buffer = np.stack(
+                [
+                    step_res.infos[i]["terminal_obs_stack"] if step_res.dones[i] else step_res.obs_stacks[i]
+                    for i in range(num_envs)
+                ],
+                axis=0,
             )
+
+            obs_metrics = agent.observe_batch(
+                obs_batch=obs_stacks,
+                actions=actions,
+                extrinsic_rewards=step_res.extrinsic_rewards,
+                next_obs_batch=next_obs_for_buffer,
+                dones=step_res.dones,
+                progression_rewards=step_res.progression_rewards,
+            )
+            session_steps += num_envs
+
+            for i in range(num_envs):
+                w_cur_raw[i] += obs_metrics[i]["raw_intrinsic_reward"]
+                w_cur_norm[i] += obs_metrics[i]["norm_intrinsic_reward"]
+                w_prog_r[i] += obs_metrics[i]["progression_reward"]
+                w_steps[i] += 1
+
+            last_w0_cur_raw = obs_metrics[0]["raw_intrinsic_reward"]
+            last_w0_cur_norm = obs_metrics[0]["norm_intrinsic_reward"]
+            last_w0_info = step_res.infos[0]
+
+            step_num = agent.total_steps
+            mean_raw_cur = float(np.mean([m["raw_intrinsic_reward"] for m in obs_metrics]))
+            mean_norm_cur = float(np.mean([m["norm_intrinsic_reward"] for m in obs_metrics]))
+            mean_prog_r = float(np.mean(step_res.progression_rewards))
+            writer.add_scalar("curiosity/raw_step", mean_raw_cur, step_num)
+            writer.add_scalar("curiosity/norm_step", mean_norm_cur, step_num)
+            writer.add_scalar("progression/reward_step", mean_prog_r, step_num)
+
+            # Batched GPU Wake Updates (scale updates with parallel envs to keep RTX 4080 Super busy)
+            if len(agent.replay_buffer) >= warmup_steps:
+                wake_m = agent.wake_update()
+                if wake_m is not None:
+                    last_td_loss = wake_m["td_loss"]
+                    last_icm_loss = wake_m["icm_loss"]
+                    writer.add_scalar("loss/td_loss", wake_m["td_loss"], step_num)
+                    writer.add_scalar("loss/icm_total", wake_m["icm_loss"], step_num)
+                    writer.add_scalar("loss/icm_inverse", wake_m["icm_inverse_loss"], step_num)
+                    writer.add_scalar("loss/icm_forward", wake_m["icm_forward_loss"], step_num)
+                    writer.add_scalar("q/mean_q", wake_m["mean_q"], step_num)
+
+            # Compose HUD frame for worker 0 live view and/or video recording
+            if (viewer is not None and viewer.active) or w0_recording:
+                hud_frame = compose_hud_frame(
+                    pov_64=step_res.povs[0],
+                    raw_pov=step_res.worker0_raw_pov,
+                    episode=agent.total_episodes + 1,
+                    step=agent.total_steps,
+                    total_steps=total_steps_target,
+                    action_name=str(last_w0_info.get("action_name", "-")),
+                    curiosity_raw=last_w0_cur_raw,
+                    curiosity_norm=last_w0_cur_norm,
+                    displacement=float(last_w0_info.get("max_displacement", 0.0)),
+                    epsilon=agent.epsilon,
+                    sleep_cycles=agent.sleep_cycles,
+                    blocks_mined=int(last_w0_info.get("blocks_mined", 0)),
+                    items_picked=int(last_w0_info.get("items_picked", 0)),
+                    unique_discoveries=int(last_w0_info.get("unique_discoveries", 0)),
+                    num_envs=num_envs,
+                    pitch=float(last_w0_info.get("pitch", 0.0)),
+                )
+                if viewer is not None and viewer.active:
+                    viewer.show_rgb(hud_frame)
+                if w0_recording:
+                    w0_frames.append(hud_frame)
+
+            # Handle completed episodes across any worker
+            for i in range(num_envs):
+                if step_res.dones[i]:
+                    summary = step_res.infos[i]["episode_summary"]
+                    agent.total_episodes += 1
+                    ep = agent.total_episodes
+                    ep_len = max(1, w_steps[i])
+                    ep_cur_raw_mean = w_cur_raw[i] / ep_len
+                    ep_cur_norm_mean = w_cur_norm[i] / ep_len
+                    ep_prog_total = w_prog_r[i]
+
+                    now = time.time()
+                    sps = session_steps / max(now - session_start, 1e-6)
+
+                    writer.add_scalar("episode/survival_steps", summary["survival_steps"], ep)
+                    writer.add_scalar("episode/mean_curiosity_raw", ep_cur_raw_mean, ep)
+                    writer.add_scalar("episode/mean_curiosity_norm", ep_cur_norm_mean, ep)
+                    writer.add_scalar("episode/progression_reward", ep_prog_total, ep)
+                    writer.add_scalar("episode/max_displacement", summary["max_displacement"], ep)
+                    writer.add_scalar("episode/visited_cells", summary["visited_cells"], ep)
+                    writer.add_scalar("episode/blocks_mined", summary["blocks_mined"], ep)
+                    writer.add_scalar("episode/items_picked", summary["items_picked"], ep)
+                    writer.add_scalar("episode/items_crafted", summary["items_crafted"], ep)
+                    writer.add_scalar("episode/unique_discoveries", summary["unique_discoveries"], ep)
+                    writer.add_scalar("episode/epsilon", agent.epsilon, ep)
+                    writer.add_scalar("perf/total_decision_steps_per_sec", sps, ep)
+
+                    mem_stats = agent.replay_buffer.stats()
+                    writer.add_scalar("memory/short_term_size", mem_stats["short_term_size"], agent.total_steps)
+                    writer.add_scalar("memory/long_term_size", mem_stats["long_term_size"], agent.total_steps)
+
+                    video_str = ""
+                    if i == 0:
+                        w0_ep_count += 1
+                        if w0_recording and w0_frames:
+                            vpath = video_dir / f"ep_{ep:04d}_step_{agent.total_steps:07d}.mp4"
+                            save_episode_video(w0_frames, vpath, fps=video_fps)
+                            video_str = f" | video={vpath.name}"
+                        w0_frames = []
+                        w0_recording = video_every > 0 and ((w0_ep_count + 1) % video_every == 0)
+
+                    # Periodic sleep consolidation
+                    sleep_str = ""
+                    if sleep_every_episodes > 0 and (ep - last_sleep_ep) >= sleep_every_episodes:
+                        last_sleep_ep = ep
+                        if viewer is not None and viewer.active:
+                            viewer.show_rgb(
+                                compose_hud_frame(
+                                    pov_64=step_res.povs[0],
+                                    raw_pov=step_res.worker0_raw_pov,
+                                    episode=ep,
+                                    step=agent.total_steps,
+                                    total_steps=total_steps_target,
+                                    action_name="SLEEP",
+                                    curiosity_raw=last_w0_cur_raw,
+                                    curiosity_norm=last_w0_cur_norm,
+                                    displacement=float(summary["max_displacement"]),
+                                    epsilon=agent.epsilon,
+                                    sleep_cycles=agent.sleep_cycles,
+                                    blocks_mined=int(summary["blocks_mined"]),
+                                    items_picked=int(summary["items_picked"]),
+                                    unique_discoveries=int(summary["unique_discoveries"]),
+                                    num_envs=num_envs,
+                                    status_banner="SLEEP PHASE: CONSOLIDATING MEMORY...",
+                                )
+                            )
+                        sleep_m = agent.sleep_consolidate(num_steps=sleep_steps)
+                        if sleep_m["sleep_steps"] > 0:
+                            writer.add_scalar("sleep/td_loss", sleep_m["sleep_td_loss"], agent.sleep_cycles)
+                            writer.add_scalar("sleep/distill_loss", sleep_m["sleep_distill_loss"], agent.sleep_cycles)
+                            writer.add_scalar("sleep/icm_loss", sleep_m["sleep_icm_loss"], agent.sleep_cycles)
+                            sleep_str = (
+                                f" | sleep#{agent.sleep_cycles}(td={sleep_m['sleep_td_loss']:.3f}, "
+                                f"distill={sleep_m['sleep_distill_loss']:.4f}, icm={sleep_m['sleep_icm_loss']:.3f})"
+                            )
+
+                    if checkpoint_every_episodes > 0 and (ep - last_ckpt_ep) >= checkpoint_every_episodes:
+                        last_ckpt_ep = ep
+                        agent.save_checkpoint(latest_ckpt)
+                        agent.save_checkpoint(ckpt_dir / f"ep_{ep:04d}_step_{agent.total_steps:07d}.pt")
+
+                    print(
+                        f"[Ep {ep:04d} W{i} | Step {agent.total_steps}/{total_steps_target}] "
+                        f"surv={summary['survival_steps']} ({sps:.1f} dec/s) | "
+                        f"mined={int(summary['blocks_mined'])} pick={int(summary['items_picked'])} "
+                        f"disc={int(summary['unique_discoveries'])} cells={int(summary['visited_cells'])} "
+                        f"disp={summary['max_displacement']:.1f}m | "
+                        f"cur={ep_cur_raw_mean:.3f} prog={ep_prog_total:.1f} | "
+                        f"eps={agent.epsilon:.2f} td={last_td_loss:.3f} icm={last_icm_loss:.3f}"
+                        f"{sleep_str}{video_str}",
+                        flush=True,
+                    )
+
+                    w_cur_raw[i] = 0.0
+                    w_cur_norm[i] = 0.0
+                    w_prog_r[i] = 0.0
+                    w_steps[i] = 0
+
+            obs_stacks = step_res.obs_stacks
 
     except KeyboardInterrupt:
         print("\n[INTERRUPT] Gracefully stopping training and saving latest checkpoint...")
@@ -399,7 +417,7 @@ def train(cfg: Dict[str, Any], resume: bool = True) -> None:
             viewer.close()
         writer.flush()
         writer.close()
-        env.close()
+        vec_env.close()
         elapsed_total = time.time() - session_start
         print(
             f"=== Training Session Finished ===\n"

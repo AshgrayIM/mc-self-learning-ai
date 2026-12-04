@@ -1,39 +1,48 @@
-# Default configuration for Minecraft 64x64 Self-Learning AI
-run_name: mc_curiosity_v1
-env_id: MineRLExplore64-v0
+# Default configuration (v2) for Self-Progressing Minecraft 64x64 AI
+run_name: mc_progress_v2
+env_id: MineRLProgress64-v0
 obs_size: 64
 render_size: 256
+frame_stack: 4
 action_repeat: 4
+pitch_min: -35.0
+pitch_max: 45.0
+
+# Parallelism & GPU utilization (RTX 4080 Super + 64GB RAM)
+num_envs: 4
+worker_stagger_sec: 4.0
+use_amp: true
 
 # Training schedule
-total_steps: 20000
+total_steps: 50000
 episode_steps: 250
-warmup_steps: 64
-update_every: 1
-sleep_every_episodes: 1
-sleep_steps: 32
-checkpoint_every_episodes: 2
-video_every: 2
+warmup_steps: 256
+updates_per_step: 2
+sleep_every_episodes: 4
+sleep_steps: 48
+checkpoint_every_episodes: 4
+video_every: 4
 video_fps: 15
 seed: 42
 
-# Agent hyperparameters
-feature_dim: 256
-hidden_dim: 256
+# Agent hyperparameters (IMPALA Residual CNN + Dueling Double DQN + ICM + Dual-Memory)
+feature_dim: 512
+hidden_dim: 512
 gamma: 0.99
 q_lr: 0.0003
 icm_lr: 0.0003
 icm_beta: 0.2
 intrinsic_reward_scale: 1.0
+progression_reward_weight: 1.0
 extrinsic_reward_weight: 0.0
-batch_size: 64
-short_term_capacity: 20000
-long_term_capacity: 20000
+batch_size: 256
+short_term_capacity: 30000
+long_term_capacity: 30000
 long_term_ratio: 0.35
 sleep_long_term_ratio: 0.5
 sleep_distill_coef: 0.25
 target_tau: 0.01
-eps_start: 0.9
-eps_end: 0.1
-eps_decay_steps: 10000
+eps_start: 0.85
+eps_end: 0.08
+eps_decay_steps: 15000
 max_grad_norm: 5.0

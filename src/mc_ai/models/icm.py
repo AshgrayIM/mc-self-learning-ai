@@ -1,4 +1,4 @@
-"""Intrinsic Curiosity Module (ICM) for reward-free self-supervised exploration."""
+"""Intrinsic Curiosity Module (ICM) supporting frame-stacked 64x64 RGB observations."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from mc_ai.models.encoder import VisualEncoder
 
 
 class RunningRewardNormalizer:
-    """Tracks running mean/variance of intrinsic rewards for stable RL scaling."""
+    """Tracks running RMS of intrinsic rewards so mean curiosity stays near ~1.0."""
 
     def __init__(self, eps: float = 1e-4, clip: float = 5.0):
         self.mean = 0.0
@@ -39,7 +39,6 @@ class RunningRewardNormalizer:
         self.count = tot_count
 
     def normalize(self, values: torch.Tensor) -> torch.Tensor:
-        # Scale by running RMS so average curiosity stays near ~1.0 while spikes remain sharp
         rms = ((self.mean ** 2 + self.var) ** 0.5) + 1e-6
         return torch.clamp(values / rms, 0.0, self.clip)
 
@@ -54,30 +53,25 @@ class RunningRewardNormalizer:
 
 
 class IntrinsicCuriosityModule(nn.Module):
-    """ICM (Pathak et al., 2017): Inverse + Forward dynamics in learned feature space.
-
-    - Inverse model: predicts action a_t from (phi(s_t), phi(s_{t+1})) to filter out
-      uncontrollable environmental noise.
-    - Forward model: predicts phi(s_{t+1}) from (phi(s_t), a_t); its MSE serves as
-      the intrinsic curiosity reward driving exploration.
-    """
+    """ICM (Pathak et al., 2017): Inverse + Forward dynamics in learned IMPALA feature space."""
 
     def __init__(
         self,
         num_actions: int,
-        feature_dim: int = 256,
-        hidden_dim: int = 256,
+        in_channels: int = 12,
+        feature_dim: int = 512,
+        hidden_dim: int = 512,
         beta: float = 0.2,
         reward_scale: float = 1.0,
     ):
         super().__init__()
         self.num_actions = num_actions
+        self.in_channels = in_channels
         self.feature_dim = feature_dim
         self.beta = beta
         self.reward_scale = reward_scale
 
-        # Dedicated ICM feature encoder to avoid RL gradient interference
-        self.encoder = VisualEncoder(in_channels=3, feature_dim=feature_dim)
+        self.encoder = VisualEncoder(in_channels=in_channels, feature_dim=feature_dim)
 
         self.inverse_net = nn.Sequential(
             nn.Linear(feature_dim * 2, hidden_dim),
@@ -102,18 +96,15 @@ class IntrinsicCuriosityModule(nn.Module):
         phi_s = self.encoder(obs)
         phi_next = self.encoder(next_obs)
 
-        # Inverse dynamics: predict executed action from feature transition
         inv_input = torch.cat([phi_s, phi_next], dim=-1)
         action_logits = self.inverse_net(inv_input)
         inverse_loss = F.cross_entropy(action_logits, actions.long())
 
-        # Forward dynamics: predict next feature vector from (phi(s), one_hot(a))
-        action_onehot = F.one_hot(actions.long(), num_classes=self.num_actions).float()
+        action_onehot = F.one_hot(actions.long(), num_classes=self.num_actions).to(phi_s.dtype)
         fwd_input = torch.cat([phi_s, action_onehot], dim=-1)
         pred_phi_next = self.forward_net(fwd_input)
 
-        # Per-sample prediction error = intrinsic curiosity signal
-        per_sample_mse = 0.5 * F.mse_loss(pred_phi_next, phi_next.detach(), reduction="none").mean(dim=-1)
+        per_sample_mse = 0.5 * F.mse_loss(pred_phi_next.float(), phi_next.detach().float(), reduction="none").mean(dim=-1)
         forward_loss = per_sample_mse.mean()
 
         icm_loss = (1.0 - self.beta) * inverse_loss + self.beta * forward_loss

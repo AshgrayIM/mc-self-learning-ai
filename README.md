@@ -8,13 +8,15 @@
 
 | 모듈 | 구현 경로 | 역할 |
 | --- | --- | --- |
-| **마인크래프트 64×64 환경** | `src/mc_ai/env_spec.py` | MineRL 1.0.2 (MC 1.16.5) 기반 `MineRLExplore64-v0` (Windows GLFW 안정성을 위해 256×256 렌더링 후 왜곡 없이 64×64×3 RGB로 다운샘플링) |
-| **이산 탐색 행동 래퍼** | `src/mc_ai/action_space.py` | 12개 3D 탐색 이산 행동(전진·점프·달리기·좌/우회전·시선 상/하·공격·후진 등) + `action_repeat=4` |
-| **시각 인코더 (CNN)** | `src/mc_ai/models/encoder.py` | 64×64×3 RGB 프레임을 `GroupNorm + LayerNorm` 기반 4층 경량 CNN으로 256차원 특징 벡터로 압축 |
-| **내재적 동기 (ICM)** | `src/mc_ai/models/icm.py` | Inverse + Forward Dynamics 모델 기반 예측 오차를 호기심 보상으로 산출하고 RMS 정규화로 스케일 안정화 |
-| **정책 네트워크 (Dueling Double DQN)** | `src/mc_ai/models/q_network.py` | Value/Advantage 분리형 Dueling Q-Network + Soft Target Update |
-| **기억 유지 (Dual-Memory + Sleep)** | `src/mc_ai/memory/replay_buffer.py`<br>`src/mc_ai/memory/consolidation.py` | 단기 링 버퍼 + 장기 Reservoir/Salience 버퍼 혼합 샘플링 및 주기적 오프라인 수면(Self-Distillation + 혼합 리플레이) 재학습 |
-| **통합 에이전트** | `src/mc_ai/agent.py` | Wake(온라인 업데이트) / Sleep(오프라인 통합) / 체크포인트 저장·복원 관리 |
+| **마인크래프트 64×64 환경** | `src/mc_ai/env_spec.py` | MineRL 1.0.2 (MC 1.16.5) 기반 `MineRLProgress64-v0` (256×256 렌더링 → 64×64×3 RGB + **4프레임 스택** + 채굴/획득/제작/처치 통계) |
+| **병렬 환경 러너** | `src/mc_ai/vec_env.py` | `MINERL_TMP_INSTANCES=1` 격리 기반 N개(기본 4개) 마인크래프트 동시 실행으로 CPU/RAM/GPU 적극 활용 |
+| **이산 탐색·채굴 행동 래퍼** | `src/mc_ai/action_space.py` | 14개 행동(부드러운 카메라 분할 회전 + **소프트 피치 가드 `[-35°, +45°]`** + **12틱 지속 채굴 `mine_hold`** + `use`) |
+| **계층적 진행/발견 보상** | `src/mc_ai/progression.py` | 공간 탐색(4m 그리드) + 최초 블록 채굴/아이템 획득/제작/처치 발견 보상 + 향후 엔더드래곤/테크트리 마일스톤 확장 훅 |
+| **시각 인코더 (IMPALA CNN)** | `src/mc_ai/models/encoder.py` | 4프레임 스택(`12×64×64`)을 IMPALA 스타일 Residual CNN으로 512차원 특징 벡터로 압축 |
+| **내재적 동기 (ICM)** | `src/mc_ai/models/icm.py` | Inverse + Forward Dynamics 예측 오차 기반 시각 호기심 보상 + RMS 정규화 |
+| **정책 네트워크 (Dueling Double DQN)** | `src/mc_ai/models/q_network.py` | Value/Advantage 분리형 Dueling Q-Network + `bfloat16` AMP + 배치 추론/업데이트(`batch_size=256`) |
+| **기억 유지 (Dual-Memory + Sleep)** | `src/mc_ai/memory/replay_buffer.py`<br>`src/mc_ai/memory/consolidation.py` | 단기 링 버퍼 + 장기 Reservoir/Salience 버퍼(높은 호기심/발견 기억 우선 보존) 및 주기적 오프라인 수면 통합(Self-Distillation) |
+| **실시간 뷰어 (HUD + 웹)** | `src/mc_ai/live_viewer.py` | OpenCV 데스크톱 창 + 브라우저 MJPEG 스트림(`http://127.0.0.1:8080`) 실시간 모니터링 |
 
 ---
 
@@ -80,17 +82,20 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 기본 설정(`configs/default.yaml`)으로 학습을 시작합니다. **같은 명령어를 다시 실행하면 `checkpoints/<run_name>/latest.pt`를 자동으로 감지해 이어서 학습(Resume)** 합니다.
 
 ```powershell
-# 실시간 플레이 화면 창 + 웹 스트림(http://127.0.0.1:8080)과 함께 학습 시작 / 자동 재개
+# [추천] 4개 병렬 환경 + 실시간 플레이 화면 창 + 웹 스트림(http://127.0.0.1:8080)으로 학습 시작 / 자동 재개
 .\run_train_live.bat
 
-# 기본 실행 / 자동 재개 (뷰어 창 없이 고속 학습, 20,000 에이전트 의사결정 스텝)
+# 4개 병렬 환경 고속 학습 (뷰어 창 없이 최고 속도, 기본 50,000 에이전트 스텝)
 .\run_train.bat
 
-# 짧은 테스트 학습 (예: 1,000 스텝, 2 에피소드마다 영상 저장)
-.\run_train.bat --run-name quick_test --total-steps 1000 --episode-steps 200 --video-every 2
+# 더 많은 병렬 환경(예: 6개) 또는 더 높은 GPU 활용(스텝당 4회 업데이트)으로 실행
+.\run_train_live.bat --num-envs 6 --updates-per-step 4
+
+# 단일 환경으로 가볍게 실시간 시청
+.\run_train_live.bat --num-envs 1
 
 # 기존 체크포인트를 무시하고 처음부터 새로 시작
-.\run_train.bat --run-name mc_curiosity_v1 --no-resume
+.\run_train_live.bat --run-name mc_progress_v2 --no-resume
 ```
 
 - **실시간 플레이 화면 보기 (`.\run_train_live.bat`)**:

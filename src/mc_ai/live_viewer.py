@@ -22,6 +22,11 @@ def compose_hud_frame(
     displacement: float = 0.0,
     epsilon: float = 0.0,
     sleep_cycles: int = 0,
+    blocks_mined: int = 0,
+    items_picked: int = 0,
+    unique_discoveries: int = 0,
+    num_envs: int = 1,
+    pitch: float = 0.0,
     status_banner: str = "",
 ) -> np.ndarray:
     """Compose an RGB HUD dashboard frame (width=512, height=344).
@@ -62,14 +67,16 @@ def compose_hud_frame(
             cv2.LINE_AA,
         )
 
-    hud = np.full((88, 512, 3), 22, dtype=np.uint8)
-    line1 = f"Ep {episode:04d} | Step {step}/{total_steps} | Act: {action_name:<14s} | Disp: {displacement:5.1f}m"
-    line2 = f"Curiosity: {curiosity_raw:.4f} (norm {curiosity_norm:.2f}) | Eps: {epsilon:.2f} | Sleep#{sleep_cycles}"
-    cv2.putText(hud, line1, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (235, 235, 235), 1, cv2.LINE_AA)
-    cv2.putText(hud, line2, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (170, 225, 255), 1, cv2.LINE_AA)
+    hud = np.full((112, 512, 3), 22, dtype=np.uint8)
+    line1 = f"Ep {episode:04d} | Step {step}/{total_steps} | Env x{num_envs} | Act: {action_name:<12s}"
+    line2 = f"Mined: {blocks_mined:3d} | Picked: {items_picked:3d} | Disc: {unique_discoveries:2d} | Disp: {displacement:5.1f}m | Pitch: {pitch:+4.0f}"
+    line3 = f"Curiosity: {curiosity_raw:.4f} (norm {curiosity_norm:.2f}) | Eps: {epsilon:.2f} | Sleep#{sleep_cycles}"
+    cv2.putText(hud, line1, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 235, 235), 1, cv2.LINE_AA)
+    cv2.putText(hud, line2, (10, 41), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (160, 245, 175), 1, cv2.LINE_AA)
+    cv2.putText(hud, line3, (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (170, 225, 255), 1, cv2.LINE_AA)
 
     # Live curiosity bar (0.0 ~ 3.0 normalized range)
-    bar_x, bar_y, bar_w, bar_h = 10, 56, 492, 18
+    bar_x, bar_y, bar_w, bar_h = 10, 74, 492, 18
     cv2.rectangle(hud, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (48, 48, 48), -1)
     fill_ratio = min(max(curiosity_norm / 3.0, 0.0), 1.0)
     fill_w = int(bar_w * fill_ratio)
@@ -77,7 +84,7 @@ def compose_hud_frame(
     if fill_w > 0:
         cv2.rectangle(hud, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), bar_color, -1)
     cv2.rectangle(hud, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (110, 110, 110), 1)
-    cv2.putText(hud, "Curiosity Signal  [Press Q to hide window]", (16, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (245, 245, 245), 1, cv2.LINE_AA)
+    cv2.putText(hud, "Curiosity Signal  [Press Q to hide window]", (16, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (245, 245, 245), 1, cv2.LINE_AA)
 
     canvas_bgr = np.concatenate([top_bgr, hud], axis=0)
     return cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
@@ -177,7 +184,7 @@ class LiveMonitorViewer:
 
         if self.enable_window:
             cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-            cv2.resizeWindow(self.window_name, int(512 * display_scale), int(344 * display_scale))
+            cv2.resizeWindow(self.window_name, int(512 * display_scale), int(368 * display_scale))
             self._window_open = True
 
         if web_port and web_port > 0:

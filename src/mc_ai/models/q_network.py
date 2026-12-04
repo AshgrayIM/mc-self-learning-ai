@@ -1,4 +1,4 @@
-"""Dueling Q-Network built on top of the lightweight 64x64 VisualEncoder."""
+"""Dueling Q-Network built on top of the IMPALA Residual VisualEncoder."""
 
 from __future__ import annotations
 
@@ -11,10 +11,16 @@ from mc_ai.models.encoder import VisualEncoder
 class DuelingQNetwork(nn.Module):
     """Dueling Double DQN architecture: Q(s, a) = V(s) + (A(s, a) - mean_a A(s, a))."""
 
-    def __init__(self, num_actions: int, feature_dim: int = 256, hidden_dim: int = 256):
+    def __init__(
+        self,
+        num_actions: int,
+        in_channels: int = 12,
+        feature_dim: int = 512,
+        hidden_dim: int = 512,
+    ):
         super().__init__()
         self.num_actions = num_actions
-        self.encoder = VisualEncoder(in_channels=3, feature_dim=feature_dim)
+        self.encoder = VisualEncoder(in_channels=in_channels, feature_dim=feature_dim)
 
         self.value_stream = nn.Sequential(
             nn.Linear(feature_dim, hidden_dim),
