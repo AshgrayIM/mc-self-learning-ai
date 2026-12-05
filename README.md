@@ -114,6 +114,25 @@ conda run --no-capture-output -n mc-ai python tests/test_ai_modules.py --with-mi
 
 ---
 
+## 3-B. 지능형 백지 탐험가 모드 (로컬 VLM + 자가 기억 일지 + 한글 실시간 속마음)
+
+마인크래프트 공략 없이 **관찰·가설·실험·장기 기억** 능력을 가진 로컬 멀티모달 VLM(`Ollama + qwen2.5vl:7b`, RTX 4080 Super GPU 실행)으로 지속 월드를 탐험합니다.
+
+```powershell
+# 로컬 VLM + 한글 실시간 속마음 자막 창 + 브라우저(http://127.0.0.1:8080) + 60초 FHD 클립
+.\run_vlm_live.bat
+
+# 기억 일지를 초기화하고 완전히 백지 상태에서 새로 시작
+.\run_vlm_live.bat --no-resume
+```
+
+- **자가 생존 일지 및 대본 로그**:
+  - `memory/vlm_main/journal.md` — AI가 직접 실험해 깨달은 세계의 법칙(장기 기억)과 수면 복습 정리본
+  - `memory/vlm_main/thoughts.jsonl` — 매 턴의 관찰·속마음·목표·행동·결과 전체 타임스탬프 로그
+  - `videos/vlm_main/achievements/clip_manifest.jsonl` — 1080p 60fps(30초+30초) 클립과 그 순간 AI의 속마음이 1:1로 기록됨
+
+---
+
 ## 4. 체크포인트 관전 / 쇼케이스 모드 (1배속 FHD)
 
 학습된 체크포인트(`latest.pt` 또는 특정 시점 `step_XXXXXXX.pt`)를 불러와 **학습 없이 AI가 1배속 실시간으로 플레이하는 모습**을 구경하거나 OBS / MP4로 녹화할 수 있습니다.
